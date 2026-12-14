@@ -9,6 +9,7 @@ import 'package:cda_inventory/services/pdf_export_service.dart';
 import 'add_edit_new_product_screen.dart';
 import 'new_product_detail_screen.dart';
 import 'package:cda_inventory/screens/bulk_import/bulk_import_screen.dart';
+import 'products_history_screen.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  NEW PRODUCT LIST SCREEN  (dashboard + search + filters + sort + view/
@@ -589,6 +590,18 @@ class _NewProductListScreenState extends State<NewProductListScreen>
             ),
           ]
               : [
+            TextButton.icon(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  settings: const RouteSettings(name: 'Products History'),
+                  builder: (_) => const ProductsHistoryScreen(),
+                ),
+              ),
+              style: TextButton.styleFrom(foregroundColor: Colors.white),
+              icon: const Icon(Icons.manage_history_rounded),
+              label: const Text('Products History', style: TextStyle(fontWeight: FontWeight.w700)),
+            ),
             IconButton(
               icon: const Icon(Icons.checklist_rounded),
               tooltip: 'Select to delete',

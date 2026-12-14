@@ -1,5 +1,6 @@
 // lib/screens/delivery_challan/add_delivery_challan_screen.dart
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:printing/printing.dart';
 import 'package:cda_inventory/models/delivery_challan.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
@@ -30,6 +31,7 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
 
   final customerController = TextEditingController();
   final phoneController = TextEditingController();
+  final emailController = TextEditingController();
   final challanDateController = TextEditingController();
   final dueDateController = TextEditingController();
   final notesController = TextEditingController();
@@ -57,6 +59,7 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
     if (e != null) {
       customerController.text = e.customer?.name ?? '';
       phoneController.text = e.customer?.phone ?? '';
+      emailController.text = e.customer?.email ?? '';
       challanDateController.text = e.challanDate;
       dueDateController.text = e.dueDate ?? '';
       notesController.text = e.notes;
@@ -140,7 +143,7 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
     return DeliveryChallan(
       id: widget.existing?.id,
       challanNo: widget.existing?.challanNo ?? 'DRAFT',
-      customer: CustomerDetails(name: customerController.text.trim(), phone: phoneController.text.trim()),
+      customer: CustomerDetails(name: customerController.text.trim(), phone: phoneController.text.trim(), email: EmailIdField.value(emailController)),
       challanDate: challanDateController.text.trim(),
       dueDate: dueDateController.text.trim().isEmpty ? null : dueDateController.text.trim(),
       status: selectedStatus,
@@ -174,6 +177,11 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
       showAppSnack(context, 'Customer name is required', isError: true);
       return;
     }
+    final emailErr = EmailIdField.problem(emailController.text);
+    if (emailErr != null) {
+      showAppSnack(context, emailErr, isError: true);
+      return;
+    }
     if (_lineItems.isEmpty) {
       showAppSnack(context, 'Add at least one item', isError: true);
       return;
@@ -185,7 +193,7 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
         final challan = DeliveryChallan(
           id: updated.id,
           challanNo: updated.challanNo,
-          customer: CustomerDetails(name: customerController.text.trim(), phone: phoneController.text.trim()),
+          customer: CustomerDetails(name: customerController.text.trim(), phone: phoneController.text.trim(), email: EmailIdField.value(emailController)),
           challanDate: challanDateController.text.trim(),
           dueDate: dueDateController.text.trim().isEmpty ? null : dueDateController.text.trim(),
           status: selectedStatus,
@@ -216,6 +224,7 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
         customer: CustomerDetails(
           name: customerController.text.trim(),
           phone: phoneController.text.trim(),
+          email: EmailIdField.value(emailController),
         ),
         challanDate: challanDateController.text.trim(),
         dueDate: dueDateController.text.trim().isEmpty ? null : dueDateController.text.trim(),
@@ -241,6 +250,7 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
         onAddMore: () => setState(() {
           customerController.clear();
           phoneController.clear();
+          emailController.clear();
           notesController.clear();
           vehicleController.clear();
           transportController.clear();
@@ -275,6 +285,7 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
   void dispose() {
     customerController.dispose();
     phoneController.dispose();
+    emailController.dispose();
     challanDateController.dispose();
     dueDateController.dispose();
     notesController.dispose();
@@ -334,12 +345,20 @@ class _AddDeliveryChallanScreenState extends State<AddDeliveryChallanScreen> {
   Widget _topRow() {
     return LayoutBuilder(builder: (context, c) {
       final narrow = c.maxWidth < 760;
-      final customerBlock = Row(children: [
-        Expanded(flex: 2, child: TextFormField(controller: customerController, style: const TextStyle(fontSize: 13, color: kTextDark),
-            textCapitalization: TextCapitalization.words, decoration: _dec(hint: 'Customer Name *'))),
-        const SizedBox(width: 10),
-        Expanded(child: TextFormField(controller: phoneController, keyboardType: TextInputType.phone,
-            style: const TextStyle(fontSize: 13, color: kTextDark), decoration: _dec(hint: 'Phone No.'))),
+      final customerBlock = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(flex: 2, child: TextFormField(controller: customerController, style: const TextStyle(fontSize: 13, color: kTextDark),
+              textCapitalization: TextCapitalization.words, decoration: _dec(hint: 'Customer Name *'))),
+          const SizedBox(width: 10),
+          Expanded(child: TextFormField(controller: phoneController, keyboardType: TextInputType.phone,
+              style: const TextStyle(fontSize: 13, color: kTextDark), decoration: _dec(hint: 'Phone No.'))),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(flex: 2, child: EmailIdField(controller: emailController, decoration: _dec(hint: 'Email ID'))),
+          const SizedBox(width: 10),
+          const Expanded(child: SizedBox()),
+        ]),
       ]);
       final metaBlock = Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
         _metaRow('Challan Date', InkWell(onTap: () => _pickDate(challanDateController), child: SizedBox(width: 180,

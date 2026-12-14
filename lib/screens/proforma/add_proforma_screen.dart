@@ -7,6 +7,7 @@
 // this app's own navy/teal design language (same tokens as Add Invoice).
 
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:printing/printing.dart';
 import 'package:cda_inventory/models/proforma_invoice.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
@@ -551,20 +552,21 @@ class _AddProformaScreenState extends State<AddProformaScreen> {
               _partyAutocomplete(accentColor),
               const SizedBox(height: 14),
               _field(
+                controller: _emailController,
+                label: 'Email ID',
+                hint: 'e.g. customer@gmail.com',
+                icon: Icons.email_outlined,
+                keyboardType: TextInputType.emailAddress,
+                accentColor: accentColor,
+                validator: EmailIdField.problem,
+              ),
+              const SizedBox(height: 14),
+              _field(
                 controller: _phoneController,
                 label: 'Phone No.',
                 hint: 'e.g. 98765 43210',
                 icon: Icons.call_outlined,
                 keyboardType: TextInputType.phone,
-                accentColor: accentColor,
-              ),
-              const SizedBox(height: 14),
-              _field(
-                controller: _emailController,
-                label: 'Customer Email',
-                hint: 'e.g. customer@email.com',
-                icon: Icons.email_outlined,
-                keyboardType: TextInputType.emailAddress,
                 accentColor: accentColor,
               ),
               const SizedBox(height: 14),

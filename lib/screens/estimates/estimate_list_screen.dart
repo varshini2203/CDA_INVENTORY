@@ -8,9 +8,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:cda_inventory/services/estimate_service.dart';
 import 'package:cda_inventory/services/estimate_pdf_service.dart';
 import 'package:cda_inventory/models/estimate.dart';
@@ -18,6 +16,7 @@ import 'package:cda_inventory/screens/estimates/add_estimate_screen.dart';
 import 'package:cda_inventory/screens/invoices/add_invoice_screen.dart';
 import 'package:cda_inventory/screens/purchases/add_purchase_screen.dart';
 import 'package:cda_inventory/widgets/common/sales_filters.dart';
+import 'package:cda_inventory/services/sales_export_service.dart';
 
 class EstimateListScreen extends StatefulWidget {
   const EstimateListScreen({super.key});
@@ -305,20 +304,31 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
   }
 
   // ── Export (bulk) ─────────────────────────────────────────────────────
-  Future<void> _exportCsv() async {
+
+  // ── Export: real Excel (.xlsx) + PDF report — SalesExportService ─────
+  static const String _exportTitle = 'Estimate Quotation';
+  static const List<String> _exportHeaders = ['Date', 'Reference No', 'Party Name', 'Amount', 'Balance', 'Status'];
+  List<List<Object?>> get _exportRows => _filteredEstimates
+      .map((e) => <Object?>[e.estimateDate, e.referenceNo, e.partyName, e.grandTotal, e.balanceDue, e.effectiveStatus])
+      .toList();
+  List<MapEntry<String, String>> get _exportSummary => [MapEntry('Total Quotations', _money2.format(_totalQuotations)), MapEntry('Count', '${_filteredEstimates.length}')];
+
+  Future<void> _exportExcel() async {
     if (_filteredEstimates.isEmpty) {
       _showSnack('Nothing to export', isError: true);
       return;
     }
-    final buffer = StringBuffer();
-    buffer.writeln('Date,Reference No,Party Name,Amount,Balance,Status');
-    for (final e in _filteredEstimates) {
-      buffer.writeln(
-        '${e.estimateDate},${e.referenceNo},${e.partyName},'
-            '${e.grandTotal.toStringAsFixed(2)},${e.balanceDue.toStringAsFixed(2)},${e.effectiveStatus}',
+    try {
+      await SalesExportService.excel(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        sumCols: const {3, 4},
+        summary: _exportSummary,
       );
+    } catch (e) {
+      _showSnack('Excel export failed: $e', isError: true);
     }
-    await Share.share(buffer.toString(), subject: 'Estimate/Quotation Export (${_filteredEstimates.length})');
   }
 
   Future<void> _exportPdf() async {
@@ -326,31 +336,18 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
       _showSnack('Nothing to export', isError: true);
       return;
     }
-    final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          pw.Header(level: 0, text: 'Estimate / Quotation Report'),
-          pw.Table.fromTextArray(
-            headers: ['Date', 'Reference no', 'Party Name', 'Amount', 'Balance', 'Status'],
-            data: _filteredEstimates
-                .map((e) => [
-              e.estimateDate,
-              e.referenceNo,
-              e.partyName,
-              e.grandTotal.toStringAsFixed(2),
-              e.balanceDue.toStringAsFixed(2),
-              e.effectiveStatus,
-            ])
-                .toList(),
-          ),
-          pw.SizedBox(height: 16),
-          pw.Text('Total Quotations: Rs. ${_totalQuotations.toStringAsFixed(2)}',
-              style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-        ],
-      ),
-    );
-    await Printing.sharePdf(bytes: await doc.save(), filename: 'estimate_quotation_report.pdf');
+    try {
+      await SalesExportService.pdf(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        moneyCols: const {3, 4},
+        sumCols: const {3, 4},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      _showSnack('PDF export failed: $e', isError: true);
+    }
   }
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -821,7 +818,7 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
         IconButton(
           tooltip: 'Export to Excel',
           icon: const Icon(Icons.grid_on_rounded, size: 20, color: kGreen),
-          onPressed: _exportCsv,
+          onPressed: _exportExcel,
         ),
         IconButton(
           tooltip: 'Print / Export PDF',

@@ -9,6 +9,7 @@
 
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:printing/printing.dart';
 import 'package:cda_inventory/models/purchase_order.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
@@ -74,6 +75,7 @@ class _AddPurchaseOrderScreenState extends State<AddPurchaseOrderScreen> {
 
   final _vendorNameController = TextEditingController();
   final _phoneController = TextEditingController();
+  final _emailController = TextEditingController();
   final _poNumberController = TextEditingController();
   final _shippingController = TextEditingController(text: '0');
   final _notesController = TextEditingController();
@@ -141,6 +143,7 @@ class _AddPurchaseOrderScreenState extends State<AddPurchaseOrderScreen> {
       final o = widget.orderToEdit!;
       _vendorNameController.text = o.vendorName;
       _phoneController.text = o.vendorPhone ?? '';
+      _emailController.text = o.vendorEmail ?? '';
       _poNumberController.text = o.poNumber ?? '';
       _notesController.text = o.notes;
       _status = o.status;
@@ -189,6 +192,7 @@ class _AddPurchaseOrderScreenState extends State<AddPurchaseOrderScreen> {
   void dispose() {
     _vendorNameController.dispose();
     _phoneController.dispose();
+    _emailController.dispose();
     _poNumberController.dispose();
     _shippingController.dispose();
     _notesController.dispose();
@@ -257,6 +261,11 @@ class _AddPurchaseOrderScreenState extends State<AddPurchaseOrderScreen> {
       _showSnack('Vendor name is required', isError: true);
       return;
     }
+    final emailErr = EmailIdField.problem(_emailController.text);
+    if (emailErr != null) {
+      _showSnack(emailErr, isError: true);
+      return;
+    }
 
     setState(() => _isSaving = true);
     try {
@@ -268,6 +277,7 @@ class _AddPurchaseOrderScreenState extends State<AddPurchaseOrderScreen> {
         productName: validRows.length == 1 ? validRows.first.itemController.text.trim() : '${validRows.length} items',
         vendorName: _vendorNameController.text.trim(),
         vendorPhone: _phoneController.text.trim().isEmpty ? null : _phoneController.text.trim(),
+        vendorEmail: EmailIdField.value(_emailController),
         quantity: totalQty,
         expectedCost: avgCost,
         branch: _selectedBranch,
@@ -464,17 +474,21 @@ class _AddPurchaseOrderScreenState extends State<AddPurchaseOrderScreen> {
       children: [
         Expanded(
           flex: 3,
-          child: Row(children: [
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Expanded(
               flex: 2,
-              child: TextFormField(
-                controller: _vendorNameController,
-                style: const TextStyle(color: kTextDark, fontSize: 13),
-                decoration: _fieldDecoration(hint: 'Search Vendor by Name/Phone *').copyWith(
-                  suffixIcon: const Icon(Icons.keyboard_arrow_down_rounded, color: kTextMute, size: 20),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                TextFormField(
+                  controller: _vendorNameController,
+                  style: const TextStyle(color: kTextDark, fontSize: 13),
+                  decoration: _fieldDecoration(hint: 'Search Vendor by Name/Phone *').copyWith(
+                    suffixIcon: const Icon(Icons.keyboard_arrow_down_rounded, color: kTextMute, size: 20),
+                  ),
+                  validator: (v) => (v == null || v.trim().isEmpty) ? 'Required' : null,
                 ),
-                validator: (v) => (v == null || v.trim().isEmpty) ? 'Required' : null,
-              ),
+                const SizedBox(height: 8),
+                EmailIdField(controller: _emailController, decoration: _fieldDecoration(hint: 'Email ID')),
+              ]),
             ),
             const SizedBox(width: 10),
             Expanded(

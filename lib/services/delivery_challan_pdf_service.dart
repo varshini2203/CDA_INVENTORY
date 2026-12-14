@@ -122,6 +122,9 @@ class DeliveryChallanPdfService {
                       if ((challan.customer?.phone ?? '').isNotEmpty)
                         pw.Text('Contact No. : ${challan.customer?.phone}',
                             style: const pw.TextStyle(fontSize: 9)),
+                      if ((challan.customer?.email ?? '').isNotEmpty)
+                        pw.Text('Email : ${challan.customer?.email}',
+                            style: const pw.TextStyle(fontSize: 9)),
                     ],
                   ),
                 ),

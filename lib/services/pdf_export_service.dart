@@ -4,8 +4,12 @@
 // `printing` package, which handles browser download / native share
 // automatically depending on platform.
 
+import 'dart:async';
+import 'dart:convert' show base64Decode;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart' show BuildContext, MaterialPageRoute, Navigator;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:intl/intl.dart';
 import 'package:pdf/pdf.dart';
@@ -18,6 +22,10 @@ import 'package:cda_inventory/models/purchase.dart';
 import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/services/new_product_service.dart';
 import 'package:cda_inventory/services/report_service.dart';
+import 'package:cda_inventory/widgets/reports/pdf_preview_page.dart';
+
+import 'excel_export_io.dart'
+if (dart.library.html) 'excel_export_web.dart' as platform;
 
 class PdfExportService {
   PdfExportService._();
@@ -39,8 +47,14 @@ class PdfExportService {
 
   static Future<Uint8List> _loadLogo() async {
     if (_cachedLogo != null) return _cachedLogo!;
-    final data = await rootBundle.load('assets/images/logo.png');
-    _cachedLogo = data.buffer.asUint8List();
+    try {
+      final data = await rootBundle.load('assets/images/logo.png');
+      _cachedLogo = data.buffer.asUint8List();
+    } catch (_) {
+      // Logo asset missing → use a blank 1x1 image so the PDF still builds.
+      _cachedLogo = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==');
+    }
     return _cachedLogo!;
   }
 
@@ -67,15 +81,27 @@ class PdfExportService {
 
   // ── PUBLIC ENTRY POINTS ──────────────────────────────────────────────────
 
+  /// Web: saves the file straight to Downloads. Mobile/desktop: share sheet.
   static Future<void> download(Uint8List bytes, String filename) async {
-    await Printing.sharePdf(bytes: bytes, filename: filename);
+    if (kIsWeb) {
+      await platform.saveOrDownload(bytes, filename, mimeType: 'application/pdf');
+    } else {
+      await Printing.sharePdf(bytes: bytes, filename: filename);
+    }
   }
 
-  static Future<void> preview(Uint8List bytes, String title) async {
-    await Printing.layoutPdf(
-      onLayout: (_) async => bytes,
-      name: title,
-    );
+  /// With [context]: opens an in-app preview page (zoom, print, download).
+  /// Without: opens the browser print preview. Never waits for the print
+  /// dialog to close (on web that future can hang and lock the buttons).
+  static Future<void> preview(Uint8List bytes, String title, {BuildContext? context}) async {
+    if (context != null) {
+      unawaited(Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => PdfPreviewPage(bytes: bytes, title: title),
+      )));
+      return;
+    }
+    unawaited(Printing.layoutPdf(onLayout: (_) async => bytes, name: title)
+        .catchError((_) => false));
   }
 
   // ── FULL MONTHLY REPORT ──────────────────────────────────────────────────

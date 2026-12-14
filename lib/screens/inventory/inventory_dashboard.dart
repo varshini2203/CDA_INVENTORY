@@ -39,6 +39,21 @@ class _InventoryDashboardState extends State<InventoryDashboard>
   String sortBy = "name";
   bool sortAscending = true;
 
+  // ── Extra filters (Filter panel) ─────────────────────────────────────────
+  // stockFilter: 'ALL' | 'IN' | 'LOW' | 'OUT'
+  String stockFilter = 'ALL';
+  String locationFilter = 'ALL';
+  DateTime? fromDate; // Added date From (inclusive)
+  DateTime? toDate;   // Added date To (inclusive)
+  bool showFilterPanel = false;
+
+  bool get _extraFiltersActive =>
+      stockFilter != 'ALL' || locationFilter != 'ALL' || fromDate != null || toDate != null;
+  int get _activeFilterCount =>
+      (stockFilter != 'ALL' ? 1 : 0) +
+          (locationFilter != 'ALL' ? 1 : 0) +
+          (fromDate != null || toDate != null ? 1 : 0);
+
   final TextEditingController _searchController = TextEditingController();
   late AnimationController _fabAnimController;
 
@@ -577,6 +592,34 @@ class _InventoryDashboardState extends State<InventoryDashboard>
           result.where((item) => item.category == selectedCategory).toList();
     }
 
+    // Stock status
+    if (stockFilter == 'IN') {
+      result = result.where((item) => !item.isLowStock && !item.isOutOfStock).toList();
+    } else if (stockFilter == 'LOW') {
+      result = result.where((item) => item.isLowStock).toList();
+    } else if (stockFilter == 'OUT') {
+      result = result.where((item) => item.isOutOfStock).toList();
+    }
+
+    // Location
+    if (locationFilter != 'ALL') {
+      result = result
+          .where((item) => item.location.trim().toLowerCase() == locationFilter.toLowerCase())
+          .toList();
+    }
+
+    // Added date From - To (both days included)
+    if (fromDate != null || toDate != null) {
+      result = result.where((item) {
+        final c = item.createdAt;
+        if (c == null) return false;
+        final day = DateTime(c.year, c.month, c.day);
+        if (fromDate != null && day.isBefore(fromDate!)) return false;
+        if (toDate != null && day.isAfter(toDate!)) return false;
+        return true;
+      }).toList();
+    }
+
     if (searchQuery.isNotEmpty) {
       final q = searchQuery.toLowerCase();
       result = result.where((item) {
@@ -969,6 +1012,7 @@ class _InventoryDashboardState extends State<InventoryDashboard>
                 SliverToBoxAdapter(child: _buildBranchToggle()),
                 SliverToBoxAdapter(child: _buildSearchBar()),
                 SliverToBoxAdapter(child: _buildCategoryChips()),
+                SliverToBoxAdapter(child: _buildFilterPanel()),
                 SliverToBoxAdapter(child: _buildToolbar()),
                 _buildInventoryList(),
                 // Breathing room so the FAB never covers the last card's
@@ -1199,40 +1243,48 @@ class _InventoryDashboardState extends State<InventoryDashboard>
               "Low",
               "$_lowStockCount",
               Icons.warning_amber_rounded,
-              _lowStockCount > 0 ? kAmber : Colors.grey.shade400),
+              _lowStockCount > 0 ? kAmber : Colors.grey.shade400,
+              onTap: () => _setStockFilter(stockFilter == 'LOW' ? 'ALL' : 'LOW'),
+              selected: stockFilter == 'LOW'),
           const SizedBox(width: 8),
           _statCard(
               "Empty",
               "$_outOfStockCount",
               Icons.remove_circle_outline_rounded,
-              _outOfStockCount > 0 ? kCoral : Colors.grey.shade400),
+              _outOfStockCount > 0 ? kCoral : Colors.grey.shade400,
+              onTap: () => _setStockFilter(stockFilter == 'OUT' ? 'ALL' : 'OUT'),
+              selected: stockFilter == 'OUT'),
         ],
       ),
     );
   }
 
-  Widget _statCard(String label, String value, IconData icon, Color color) {
+  Widget _statCard(String label, String value, IconData icon, Color color,
+      {VoidCallback? onTap, bool selected = false}) {
     return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(12),
-          boxShadow: [
-            BoxShadow(color: color.withOpacity(0.12), blurRadius: 6, offset: const Offset(0, 2)),
-          ],
-          border: Border(left: BorderSide(color: color, width: 3)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, color: color, size: 18),
-            const SizedBox(height: 4),
-            Text(value, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: color)),
-            Text(label,
-                style: TextStyle(fontSize: 9, color: Colors.grey[500]),
-                overflow: TextOverflow.ellipsis),
-          ],
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+          decoration: BoxDecoration(
+            color: selected ? color.withOpacity(0.12) : Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            boxShadow: [
+              BoxShadow(color: color.withOpacity(0.12), blurRadius: 6, offset: const Offset(0, 2)),
+            ],
+            border: Border(left: BorderSide(color: color, width: 3)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, color: color, size: 18),
+              const SizedBox(height: 4),
+              Text(value, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: color)),
+              Text(label,
+                  style: TextStyle(fontSize: 9, color: Colors.grey[500]),
+                  overflow: TextOverflow.ellipsis),
+            ],
+          ),
         ),
       ),
     );
@@ -1351,6 +1403,222 @@ class _InventoryDashboardState extends State<InventoryDashboard>
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  // ── FILTER PANEL: Stock status · Location · Added From–To ────────────────
+  void _setStockFilter(String v) => setState(() {
+    stockFilter = v;
+    _applyFilters();
+  });
+
+  void _clearExtraFilters() => setState(() {
+    stockFilter = 'ALL';
+    locationFilter = 'ALL';
+    fromDate = null;
+    toDate = null;
+    _applyFilters();
+  });
+
+  List<String> get _locationOptions {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final item in inventory) {
+      final l = item.location.trim();
+      if (l.isNotEmpty && seen.add(l.toLowerCase())) out.add(l);
+    }
+    out.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return out;
+  }
+
+  static String _ddmmyyyy(DateTime d) =>
+      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+
+  Future<void> _pickFilterDate({required bool isFrom}) async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: (isFrom ? fromDate : toDate) ?? DateTime(now.year, now.month, now.day),
+      firstDate: DateTime(2020),
+      lastDate: DateTime(now.year + 1, 12, 31),
+      helpText: isFrom ? 'ADDED FROM' : 'ADDED TO',
+    );
+    if (picked == null) return;
+    setState(() {
+      if (isFrom) {
+        fromDate = picked;
+        if (toDate != null && toDate!.isBefore(picked)) toDate = picked;
+      } else {
+        toDate = picked;
+        if (fromDate != null && fromDate!.isAfter(picked)) fromDate = picked;
+      }
+      _applyFilters();
+    });
+  }
+
+  Widget _buildFilterPanel() {
+    Widget stockChip(String value, String label, Color color) {
+      final sel = stockFilter == value;
+      return ChoiceChip(
+        label: Text(label),
+        selected: sel,
+        showCheckmark: false,
+        selectedColor: color,
+        backgroundColor: Colors.white,
+        side: BorderSide(color: sel ? color : Colors.grey.shade300),
+        labelStyle: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: sel ? Colors.white : Colors.grey.shade800,
+        ),
+        onSelected: (_) => _setStockFilter(sel && value != 'ALL' ? 'ALL' : value),
+      );
+    }
+
+    Widget dateBox(String label, DateTime? value, bool isFrom) => InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () => _pickFilterDate(isFrom: isFrom),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+              color: value != null ? kTeal : Colors.grey.shade300,
+              width: value != null ? 1.4 : 1),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Text(label,
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.grey.shade600)),
+          const SizedBox(width: 8),
+          Text(value == null ? 'dd/mm/yyyy' : _ddmmyyyy(value),
+              style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: value == null ? Colors.grey.shade400 : kNavy)),
+          const SizedBox(width: 6),
+          const Icon(Icons.calendar_today_rounded, size: 14, color: kTeal),
+        ]),
+      ),
+    );
+
+    final locations = _locationOptions;
+    final locValue = locationFilter == 'ALL' || locations.contains(locationFilter)
+        ? locationFilter
+        : 'ALL';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+      child: Container(
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: _extraFiltersActive ? kTeal : Colors.grey.shade200),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          // Header row: "Filters (n)"  ·  Clear  ·  expand
+          InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: () => setState(() => showFilterPanel = !showFilterPanel),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Row(children: [
+                const Icon(Icons.filter_alt_rounded, size: 18, color: kNavy),
+                const SizedBox(width: 8),
+                Text(
+                  _activeFilterCount > 0 ? 'Filters ($_activeFilterCount)' : 'Filters',
+                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: kNavy),
+                ),
+                const SizedBox(width: 8),
+                Text('${filteredInventory.length} of ${inventory.length} items',
+                    style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600)),
+                const Spacer(),
+                if (_extraFiltersActive)
+                  TextButton(
+                    onPressed: _clearExtraFilters,
+                    style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8)),
+                    child: const Text('Clear',
+                        style: TextStyle(color: kCoral, fontWeight: FontWeight.w700, fontSize: 12.5)),
+                  ),
+                Icon(showFilterPanel ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                    color: kNavy),
+              ]),
+            ),
+          ),
+          if (showFilterPanel) ...[
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('STOCK STATUS',
+                    style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: Colors.grey.shade500, letterSpacing: 0.6)),
+                const SizedBox(height: 6),
+                Wrap(spacing: 8, runSpacing: 8, children: [
+                  stockChip('ALL', 'All', kNavy),
+                  stockChip('IN', 'In Stock', kGreen),
+                  stockChip('LOW', 'Low Stock (1-2)', kAmber),
+                  stockChip('OUT', 'Out of Stock', kCoral),
+                ]),
+                const SizedBox(height: 14),
+                Text('LOCATION',
+                    style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: Colors.grey.shade500, letterSpacing: 0.6)),
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: locValue != 'ALL' ? kTeal : Colors.grey.shade300),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: locValue,
+                      isExpanded: true,
+                      dropdownColor: Colors.white,
+                      style: const TextStyle(fontSize: 13, color: kNavy, fontWeight: FontWeight.w600),
+                      items: [
+                        const DropdownMenuItem(value: 'ALL', child: Text('All locations')),
+                        ...locations.map((l) => DropdownMenuItem(
+                            value: l, child: Text(l, overflow: TextOverflow.ellipsis))),
+                      ],
+                      onChanged: (v) => setState(() {
+                        locationFilter = v ?? 'ALL';
+                        _applyFilters();
+                      }),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text('ADDED DATE',
+                    style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: Colors.grey.shade500, letterSpacing: 0.6)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    dateBox('From', fromDate, true),
+                    Text('-', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Colors.grey.shade600)),
+                    dateBox('To', toDate, false),
+                    if (fromDate != null || toDate != null)
+                      IconButton(
+                        tooltip: 'Clear dates',
+                        icon: const Icon(Icons.close_rounded, color: kCoral, size: 20),
+                        onPressed: () => setState(() {
+                          fromDate = null;
+                          toDate = null;
+                          _applyFilters();
+                        }),
+                      ),
+                  ],
+                ),
+              ]),
+            ),
+          ],
+        ]),
       ),
     );
   }

@@ -9,6 +9,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 import 'package:cda_inventory/models/payment_out.dart';
@@ -28,6 +29,7 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
   final _formKey = GlobalKey<FormState>();
   final vendorController = TextEditingController();
   final phoneController = TextEditingController();
+  final emailController = TextEditingController();
   final amountController = TextEditingController();
   final referenceController = TextEditingController();
   final notesController = TextEditingController();
@@ -64,6 +66,8 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
     final p = widget.paymentToEdit;
     if (p != null) {
       vendorController.text = p.vendorName;
+      phoneController.text = p.phone;
+      emailController.text = p.email;
       amountController.text = p.amount % 1 == 0 ? p.amount.toStringAsFixed(0) : p.amount.toString();
       referenceController.text = p.referenceNumber;
       notesController.text = p.notes;
@@ -79,6 +83,7 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
   void dispose() {
     vendorController.dispose();
     phoneController.dispose();
+    emailController.dispose();
     amountController.dispose();
     referenceController.dispose();
     notesController.dispose();
@@ -195,6 +200,7 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
   void _clearForm() {
     vendorController.clear();
     phoneController.clear();
+    emailController.clear();
     amountController.clear();
     referenceController.clear();
     notesController.clear();
@@ -218,6 +224,8 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
 
     final payment = PaymentOut(
       vendorName: vendorController.text.trim(),
+      phone: phoneController.text.trim(),
+      email: emailController.text.trim(),
       amount: double.parse(amountController.text.trim()),
       paymentMode: selectedMode,
       referenceNumber: referenceController.text.trim(),
@@ -414,18 +422,22 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
   Widget _buildVendorAndMetaRow() {
     return LayoutBuilder(builder: (context, constraints) {
       final isNarrow = constraints.maxWidth < 760;
-      final vendorBlock = Row(children: [
+      final vendorBlock = Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(
           flex: 2,
-          child: TextFormField(
-            controller: vendorController,
-            style: const TextStyle(color: kTextDark, fontSize: 13),
-            textCapitalization: TextCapitalization.words,
-            decoration: _fieldDecoration(hint: 'Search Vendor by Name/Phone *').copyWith(
-              suffixIcon: const Icon(Icons.keyboard_arrow_down_rounded, color: kTextMute, size: 20),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            TextFormField(
+              controller: vendorController,
+              style: const TextStyle(color: kTextDark, fontSize: 13),
+              textCapitalization: TextCapitalization.words,
+              decoration: _fieldDecoration(hint: 'Search Vendor by Name/Phone *').copyWith(
+                suffixIcon: const Icon(Icons.keyboard_arrow_down_rounded, color: kTextMute, size: 20),
+              ),
+              validator: (v) => (v == null || v.trim().isEmpty) ? 'Vendor name is required' : null,
             ),
-            validator: (v) => (v == null || v.trim().isEmpty) ? 'Vendor name is required' : null,
-          ),
+            const SizedBox(height: 8),
+            EmailIdField(controller: emailController, decoration: _fieldDecoration(hint: 'Email ID')),
+          ]),
         ),
         const SizedBox(width: 10),
         Expanded(

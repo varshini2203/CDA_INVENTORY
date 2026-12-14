@@ -279,6 +279,7 @@ class EstimatePdfService {
         ? est.customer!.name
         : est.partyName;
     final phone = est.customer?.phone ?? est.partyPhone ?? '';
+    final email = est.customer?.email ?? '';
     final address = est.customer?.billingAddress ?? '';
     final state = est.customer?.placeOfSupply ?? '';
     return pw.Row(
@@ -302,6 +303,12 @@ class EstimatePdfService {
               pw.Padding(
                 padding: const pw.EdgeInsets.only(top: 2),
                 child: pw.Text('Contact No. : $phone',
+                    style: const pw.TextStyle(fontSize: 10.5, color: _ink)),
+              ),
+            if (email.isNotEmpty)
+              pw.Padding(
+                padding: const pw.EdgeInsets.only(top: 2),
+                child: pw.Text('Email : $email',
                     style: const pw.TextStyle(fontSize: 10.5, color: _ink)),
               ),
             if (state.isNotEmpty)

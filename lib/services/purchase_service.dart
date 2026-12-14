@@ -3,6 +3,8 @@ import '../models/purchase.dart';
 import '../constants/gamification_constants.dart';
 import 'activity_log_service.dart';
 import 'staff_reward_service.dart';
+import 'new_product_purchase_service.dart';
+import '../models/invoice_line_item.dart';
 
 class PurchaseService {
   static CollectionReference<Map<String, dynamic>> get _col =>
@@ -88,10 +90,46 @@ class PurchaseService {
     }
   }
 
+  // ── UPDATE purchase (Edit Purchase — same doc, no duplicate) ─────────────
+  static Future<Map<String, dynamic>> updatePurchase(Purchase purchase) async {
+    final id = purchase.id;
+    if (id == null || id.isEmpty) return addPurchase(purchase);
+    try {
+      final data = purchase.toFirestore()..remove('created_at');
+      data['updated_at'] = FieldValue.serverTimestamp();
+      await _col.doc(id).update(data);
+      clearCache();
+      ActivityLogService.logEdit(
+        module: 'Purchases',
+        itemName: purchase.displayProductName,
+        before: const {},
+        after: {
+          'vendor': purchase.displayVendorName,
+          'quantity': purchase.displayQuantity,
+          'invoice_number': purchase.invoiceNumber,
+          'branch': purchase.branch,
+        },
+      );
+      return {'success': true, 'message': 'Purchase updated successfully', 'id': id};
+    } catch (e) {
+      return {'success': false, 'message': 'Failed to update purchase: $e'};
+    }
+  }
+
+  // ── Save line items back (with their New Product links) ──────────────────
+  static Future<void> updateLineItems(String id, List<InvoiceLineItem> items) async {
+    await _col.doc(id).update({'line_items': items.map((e) => e.toMap()).toList()});
+    clearCache();
+  }
+
   // ── DELETE purchase ────────────────────────────────────────────────────────
   static Future<Map<String, dynamic>> deletePurchase(String id) async {
     try {
       final existing = await getPurchaseById(id);
+      // Take back the stock this purchase added to New Products.
+      try {
+        await NewProductPurchaseService.rollbackPurchase(id);
+      } catch (_) {}
       await _col.doc(id).delete();
       clearCache();
       ActivityLogService.logDelete(

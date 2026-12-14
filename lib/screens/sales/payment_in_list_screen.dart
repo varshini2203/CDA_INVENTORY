@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:cda_inventory/models/payment_in.dart';
@@ -8,6 +7,7 @@ import 'package:cda_inventory/services/payment_in_service.dart';
 import 'package:cda_inventory/services/payment_in_pdf_service.dart';
 import 'package:cda_inventory/shared/inventory_ui.dart';
 import 'add_payment_in_screen.dart';
+import 'package:cda_inventory/services/sales_export_service.dart';
 
 class PaymentInListScreen extends StatefulWidget {
   const PaymentInListScreen({super.key});
@@ -136,36 +136,56 @@ class _PaymentInListScreenState extends State<PaymentInListScreen> {
   }
 
   // ── Bulk export — all filtered payments as a single PDF report ─────────
+  // ── Export: real Excel (.xlsx) + PDF report — SalesExportService ─────
+  static const String _exportTitle = 'Payment-In';
+  static const List<String> _exportHeaders = ['Date', 'Customer', 'Payment Mode', 'Reference', 'Branch', 'Amount'];
+  List<List<Object?>> get _exportRows => _filtered
+      .map((p) => <Object?>[
+    p.paymentDate,
+    p.customerName,
+    p.paymentMode,
+    p.referenceNumber.isEmpty ? '-' : p.referenceNumber,
+    kBranchLabels[p.branch] ?? p.branch,
+    p.amount,
+  ])
+      .toList();
+  List<MapEntry<String, String>> get _exportSummary => [MapEntry('Total Received', 'Rs. ${_totalValue.toStringAsFixed(2)}'), MapEntry('Payments', '${_filtered.length}')];
+
+  Future<void> _exportExcel() async {
+    if (_filtered.isEmpty) {
+      showAppSnack(context, 'Nothing to export', isError: true);
+      return;
+    }
+    try {
+      await SalesExportService.excel(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        sumCols: const {5},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'Excel export failed: $e', isError: true);
+    }
+  }
+
   Future<void> _exportPdf() async {
     if (_filtered.isEmpty) {
       showAppSnack(context, 'Nothing to export', isError: true);
       return;
     }
-    final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          pw.Header(level: 0, text: 'Payment-In Report'),
-          pw.Table.fromTextArray(
-            headers: ['Date', 'Customer', 'Mode', 'Reference', 'Branch', 'Amount'],
-            data: _filtered
-                .map((p) => [
-              p.paymentDate,
-              p.customerName,
-              p.paymentMode,
-              p.referenceNumber.isEmpty ? '-' : p.referenceNumber,
-              kBranchLabels[p.branch] ?? p.branch,
-              p.amount.toStringAsFixed(2),
-            ])
-                .toList(),
-          ),
-          pw.SizedBox(height: 16),
-          pw.Text('Total Received: Rs. ${_totalValue.toStringAsFixed(2)}',
-              style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-        ],
-      ),
-    );
-    await Printing.sharePdf(bytes: await doc.save(), filename: 'payment_in_report.pdf');
+    try {
+      await SalesExportService.pdf(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        moneyCols: const {5},
+        sumCols: const {5},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'PDF export failed: $e', isError: true);
+    }
   }
 
   // ── View full payment details ───────────────────────────────────────────
@@ -365,6 +385,7 @@ class _PaymentInListScreenState extends State<PaymentInListScreen> {
         title: const Text('Payment-In',
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
         actions: [
+          IconButton(icon: const Icon(Icons.grid_on_rounded, color: Color(0xFF1E9E48)), tooltip: 'Export to Excel', onPressed: _exportExcel),
           IconButton(icon: const Icon(Icons.picture_as_pdf_outlined), tooltip: 'Print / Export PDF', onPressed: _exportPdf),
           IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _fetch),
         ],

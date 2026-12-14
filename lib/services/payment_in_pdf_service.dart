@@ -146,6 +146,8 @@ class PaymentInPdfService {
                             style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
                         if (payment.phone.isNotEmpty)
                           pw.Text('Ph: ${payment.phone}', style: const pw.TextStyle(fontSize: 9)),
+                        if (payment.email.isNotEmpty)
+                          pw.Text('Email: ${payment.email}', style: const pw.TextStyle(fontSize: 9)),
                       ],
                     ),
                   ),

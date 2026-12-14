@@ -6,6 +6,7 @@ class PurchaseOrder {
   final String productName;
   final String vendorName;
   final String? vendorPhone;
+  final String? vendorEmail;
   final int quantity;
   final double expectedCost;
   final String branch;
@@ -23,6 +24,7 @@ class PurchaseOrder {
     required this.productName,
     required this.vendorName,
     this.vendorPhone,
+    this.vendorEmail,
     required this.quantity,
     required this.expectedCost,
     required this.branch,
@@ -43,6 +45,7 @@ class PurchaseOrder {
       productName: d['product_name']?.toString() ?? '',
       vendorName: d['vendor_name']?.toString() ?? '',
       vendorPhone: d['vendor_phone']?.toString(),
+      vendorEmail: d['vendor_email']?.toString(),
       quantity: (d['quantity'] as num?)?.toInt() ?? 0,
       expectedCost: (d['expected_cost'] as num?)?.toDouble() ?? 0.0,
       branch: d['branch']?.toString() ?? '',
@@ -65,6 +68,7 @@ class PurchaseOrder {
     'product_name': productName,
     'vendor_name': vendorName,
     'vendor_phone': vendorPhone,
+    'vendor_email': vendorEmail,
     'quantity': quantity,
     'expected_cost': expectedCost,
     'branch': branch,
@@ -82,6 +86,7 @@ class PurchaseOrder {
     productName: productName,
     vendorName: vendorName,
     vendorPhone: vendorPhone,
+    vendorEmail: vendorEmail,
     quantity: quantity,
     expectedCost: expectedCost,
     branch: branch,

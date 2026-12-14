@@ -11,6 +11,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 import 'package:printing/printing.dart';
@@ -34,6 +35,7 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
   final _formKey = GlobalKey<FormState>();
   final customerController = TextEditingController();
   final phoneController = TextEditingController();
+  final emailController = TextEditingController();
   final amountController = TextEditingController();
   final referenceController = TextEditingController();
   final notesController = TextEditingController();
@@ -81,6 +83,7 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
     if (p != null) {
       customerController.text = p.customerName;
       phoneController.text = p.phone;
+      emailController.text = p.email;
       amountController.text = p.amount % 1 == 0 ? p.amount.toStringAsFixed(0) : p.amount.toString();
       referenceController.text = p.referenceNumber;
       notesController.text = p.notes;
@@ -124,6 +127,7 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
   void dispose() {
     customerController.dispose();
     phoneController.dispose();
+    emailController.dispose();
     amountController.dispose();
     referenceController.dispose();
     notesController.dispose();
@@ -243,6 +247,7 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
   void _clearForm() {
     customerController.clear();
     phoneController.clear();
+    emailController.clear();
     amountController.clear();
     referenceController.clear();
     notesController.clear();
@@ -292,6 +297,9 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
     );
     if (phoneController.text.trim().isEmpty) {
       phoneController.text = match.customer?.phone ?? '';
+    }
+    if (emailController.text.trim().isEmpty) {
+      emailController.text = match.customer?.email ?? '';
     }
     _onCustomerChanged(name);
     FocusScope.of(context).unfocus();
@@ -394,6 +402,7 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
       id: widget.paymentToEdit?.id,
       customerName: customerController.text.trim(),
       phone: phoneController.text.trim(),
+      email: emailController.text.trim(),
       amount: totalAmount,
       paymentMode: selectedMode,
       referenceNumber: referenceController.text.trim(),
@@ -491,6 +500,7 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
     final payment = PaymentIn(
       customerName: customerController.text.trim(),
       phone: phoneController.text.trim(),
+      email: emailController.text.trim(),
       amount: totalAmount,
       paymentMode: selectedMode,
       referenceNumber: referenceController.text.trim(),
@@ -718,6 +728,12 @@ class _AddPaymentInScreenState extends State<AddPaymentInScreen> {
               decoration: _fieldDecoration(hint: 'Phone No.'),
             ),
           ),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(flex: 2, child: EmailIdField(controller: emailController, decoration: _fieldDecoration(hint: 'Email ID'))),
+          const SizedBox(width: 10),
+          const Expanded(flex: 1, child: SizedBox()),
         ]),
         if (matchingSuggestions.isNotEmpty) ...[
           const SizedBox(height: 8),

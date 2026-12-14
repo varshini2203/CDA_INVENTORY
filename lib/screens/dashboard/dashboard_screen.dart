@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cda_inventory/screens/branches/branch_list_screen.dart';
 import 'package:cda_inventory/screens/fixed_products/fixed_product_list_screen.dart';
 import 'package:cda_inventory/screens/new_products/new_product_list_screen.dart';
+import 'package:cda_inventory/screens/new_products/products_history_screen.dart';
 import 'package:cda_inventory/screens/consumables/consumable_list_screen.dart';
 import 'package:cda_inventory/screens/drone_tracking/drone_in_out_screen.dart';
 import 'package:cda_inventory/screens/drone_service/drone_service_dashboard_screen.dart';
@@ -296,6 +297,7 @@ const _drawerItems = [
   {'icon': Icons.dashboard_rounded,               'label': 'Dashboard',        'key': 'home'},
   {'icon': Icons.inventory_2_rounded,             'label': 'Inventory',        'key': 'Inventory'},
   {'icon': Icons.new_releases_rounded,            'label': 'New Products',     'key': 'New Products'},
+  {'icon': Icons.manage_history_rounded,          'label': 'Products History', 'key': 'Products History'},
   {'icon': Icons.shopping_cart_rounded,           'label': 'Purchases',        'key': 'Purchases'},
   {
     'icon': Icons.receipt_long_rounded,
@@ -415,6 +417,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     switch (title) {
       case 'Fixed Assets':     screen = const FixedProductListScreen(); break;
       case 'New Products':     screen = const NewProductListScreen();   break;
+      case 'Products History': screen = const ProductsHistoryScreen();  break;
       case 'Consumables':      screen = const ConsumableListScreen();   break;
       case 'Drone In/Out':     screen = const DroneInOutScreen();       break;
       case 'Drone Services':   screen = const DroneServiceDashboardScreen(); break;

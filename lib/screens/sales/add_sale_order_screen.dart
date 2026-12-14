@@ -1,5 +1,6 @@
 // lib/screens/sales/add_sale_order_screen.dart
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:printing/printing.dart';
 import 'package:cda_inventory/models/sale_order.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
@@ -29,6 +30,7 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
 
   final customerController = TextEditingController();
   final phoneController = TextEditingController();
+  final emailController = TextEditingController();
   final orderDateController = TextEditingController();
   final deliveryDateController = TextEditingController();
   final notesController = TextEditingController();
@@ -51,6 +53,7 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
     if (o != null) {
       customerController.text = o.customer?.name ?? '';
       phoneController.text = o.customer?.phone ?? '';
+      emailController.text = o.customer?.email ?? '';
       orderDateController.text = o.orderDate;
       deliveryDateController.text = o.deliveryDate ?? '';
       notesController.text = o.notes;
@@ -127,7 +130,7 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
     return SaleOrder(
       id: widget.orderToEdit?.id,
       orderNo: widget.orderToEdit?.orderNo ?? 'DRAFT',
-      customer: CustomerDetails(name: customerController.text.trim(), phone: phoneController.text.trim()),
+      customer: CustomerDetails(name: customerController.text.trim(), phone: phoneController.text.trim(), email: EmailIdField.value(emailController)),
       orderDate: orderDateController.text.trim(),
       deliveryDate: deliveryDateController.text.trim().isEmpty ? null : deliveryDateController.text.trim(),
       status: widget.orderToEdit?.status ?? 'Open',
@@ -156,6 +159,11 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
       showAppSnack(context, 'Customer name is required', isError: true);
       return;
     }
+    final emailErr = EmailIdField.problem(emailController.text);
+    if (emailErr != null) {
+      showAppSnack(context, emailErr, isError: true);
+      return;
+    }
     if (_lineItems.isEmpty) {
       showAppSnack(context, 'Add at least one item', isError: true);
       return;
@@ -168,6 +176,7 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
       customer: CustomerDetails(
         name: customerController.text.trim(),
         phone: phoneController.text.trim(),
+        email: EmailIdField.value(emailController),
       ),
       orderDate: orderDateController.text.trim(),
       deliveryDate: deliveryDateController.text.trim().isEmpty ? null : deliveryDateController.text.trim(),
@@ -198,6 +207,7 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
           onAddMore: () => setState(() {
             customerController.clear();
             phoneController.clear();
+            emailController.clear();
             notesController.clear();
             shippingController.text = '0';
             for (final r in _rows) r.dispose();
@@ -230,6 +240,7 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
   void dispose() {
     customerController.dispose();
     phoneController.dispose();
+    emailController.dispose();
     orderDateController.dispose();
     deliveryDateController.dispose();
     notesController.dispose();
@@ -283,12 +294,20 @@ class _AddSaleOrderScreenState extends State<AddSaleOrderScreen> {
   Widget _topRow() {
     return LayoutBuilder(builder: (context, c) {
       final narrow = c.maxWidth < 760;
-      final customerBlock = Row(children: [
-        Expanded(flex: 2, child: TextFormField(controller: customerController, style: const TextStyle(fontSize: 13, color: kTextDark),
-            textCapitalization: TextCapitalization.words, decoration: _dec(hint: 'Customer Name *'))),
-        const SizedBox(width: 10),
-        Expanded(child: TextFormField(controller: phoneController, keyboardType: TextInputType.phone,
-            style: const TextStyle(fontSize: 13, color: kTextDark), decoration: _dec(hint: 'Phone No.'))),
+      final customerBlock = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(flex: 2, child: TextFormField(controller: customerController, style: const TextStyle(fontSize: 13, color: kTextDark),
+              textCapitalization: TextCapitalization.words, decoration: _dec(hint: 'Customer Name *'))),
+          const SizedBox(width: 10),
+          Expanded(child: TextFormField(controller: phoneController, keyboardType: TextInputType.phone,
+              style: const TextStyle(fontSize: 13, color: kTextDark), decoration: _dec(hint: 'Phone No.'))),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(flex: 2, child: EmailIdField(controller: emailController, decoration: _dec(hint: 'Email ID'))),
+          const SizedBox(width: 10),
+          const Expanded(child: SizedBox()),
+        ]),
       ]);
       final metaBlock = Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
         _metaRow('Order Date', InkWell(onTap: () => _pickDate(orderDateController), child: SizedBox(width: 180,

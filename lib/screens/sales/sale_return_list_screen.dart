@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:cda_inventory/models/sale_return.dart';
@@ -7,6 +6,7 @@ import 'package:cda_inventory/services/sale_return_service.dart';
 import 'package:cda_inventory/services/sale_return_pdf_service.dart';
 import 'package:cda_inventory/shared/inventory_ui.dart';
 import 'add_sale_return_screen.dart';
+import 'package:cda_inventory/services/sales_export_service.dart';
 
 class SaleReturnListScreen extends StatefulWidget {
   const SaleReturnListScreen({super.key});
@@ -131,37 +131,57 @@ class _SaleReturnListScreenState extends State<SaleReturnListScreen> {
   }
 
   // ── Bulk export — all filtered returns as a single PDF report ──────────
+  // ── Export: real Excel (.xlsx) + PDF report — SalesExportService ─────
+  static const String _exportTitle = 'Sale Returns Credit Notes';
+  static const List<String> _exportHeaders = ['Date', 'Product', 'Customer', 'Qty', 'Reason', 'Reference Inv.', 'Amount'];
+  List<List<Object?>> get _exportRows => _filtered
+      .map((s) => <Object?>[
+    s.returnDate,
+    s.productName,
+    s.customerName,
+    s.quantity,
+    s.reason,
+    s.referenceInvoice.isEmpty ? '-' : s.referenceInvoice,
+    s.amount,
+  ])
+      .toList();
+  List<MapEntry<String, String>> get _exportSummary => [MapEntry('Total Credit Value', 'Rs. ${_totalValue.toStringAsFixed(2)}'), MapEntry('Returns', '${_filtered.length}')];
+
+  Future<void> _exportExcel() async {
+    if (_filtered.isEmpty) {
+      showAppSnack(context, 'Nothing to export', isError: true);
+      return;
+    }
+    try {
+      await SalesExportService.excel(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        sumCols: const {3, 6},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'Excel export failed: $e', isError: true);
+    }
+  }
+
   Future<void> _exportPdf() async {
     if (_filtered.isEmpty) {
       showAppSnack(context, 'Nothing to export', isError: true);
       return;
     }
-    final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          pw.Header(level: 0, text: 'Sale Returns / Credit Notes Report'),
-          pw.Table.fromTextArray(
-            headers: ['Date', 'Product', 'Customer', 'Qty', 'Reason', 'Reference Inv.', 'Amount'],
-            data: _filtered
-                .map((s) => [
-              s.returnDate,
-              s.productName,
-              s.customerName,
-              '${s.quantity}',
-              s.reason,
-              s.referenceInvoice.isEmpty ? '-' : s.referenceInvoice,
-              s.amount.toStringAsFixed(2),
-            ])
-                .toList(),
-          ),
-          pw.SizedBox(height: 16),
-          pw.Text('Total Credit Value: Rs. ${_totalValue.toStringAsFixed(2)}',
-              style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-        ],
-      ),
-    );
-    await Printing.sharePdf(bytes: await doc.save(), filename: 'sale_returns_report.pdf');
+    try {
+      await SalesExportService.pdf(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        moneyCols: const {6},
+        sumCols: const {3, 6},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'PDF export failed: $e', isError: true);
+    }
   }
 
   // ── View full return details ─────────────────────────────────────────────
@@ -347,6 +367,7 @@ class _SaleReturnListScreenState extends State<SaleReturnListScreen> {
         title: const Text('Sale Return / Credit Note',
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
         actions: [
+          IconButton(icon: const Icon(Icons.grid_on_rounded, color: Color(0xFF1E9E48)), tooltip: 'Export to Excel', onPressed: _exportExcel),
           IconButton(icon: const Icon(Icons.picture_as_pdf_outlined), tooltip: 'Print / Export PDF', onPressed: _exportPdf),
           IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _fetch),
         ],

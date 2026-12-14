@@ -1,12 +1,23 @@
 // lib/screens/invoices/add_invoice_screen.dart
 //
-// "New Sale" invoice builder — a Vyapar-style itemized invoice form
-// (customer search, invoice no/date, an editable item table with Add Row,
-// terms & conditions, shipping, round-off and a live total) reworked to
-// match this app's own navy/teal design language instead of copying the
-// reference app's white/blue theme.
+// "Add Sale" — Vyapar desktop "Sale" screen style:
+//   tab strip (Sale #1 ×  ⊕ … History ⚙ ⓧ)
+//   Sale | Credit ⬤ Cash
+//   Search by Name/Phone *  ·  Phone No.        Invoice Number / Invoice Date /
+//   Billing details                             State of supply / Firm-Branch
+//   ITEM | SERIAL NO. | DESCRIPTION | QTY | UNIT | PRICE/UNIT (Without/With Tax)
+//        | DISCOUNT % · AMOUNT | TAX % · AMOUNT | AMOUNT
+//   ADD ROW ............................. TOTAL qty · disc · tax · amount
+//   Terms & Conditions / ADD DESCRIPTION / ADD BANK DETAILS
+//   Payment Type · Shipping · Round Off · Total · Received · Balance
+//   Share ▾  |  Save
+//
+// Stock logic is unchanged: items come from New Products (stock shown,
+// qty can't go above stock). On save NewProductSaleService reduces the
+// New Product qty and REMOVES it when it reaches 0. Edit/delete rolls back.
 
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:printing/printing.dart';
 import 'package:cda_inventory/models/invoice.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
@@ -22,8 +33,11 @@ import 'package:cda_inventory/constants/payment_modes.dart';
 
 class AddInvoiceScreen extends StatefulWidget {
   final Invoice? invoiceToEdit;
+  /// "Duplicate" from the list: a NEW sale pre-filled with this invoice's
+  /// party + items (new invoice number, today's date, nothing received).
+  final Invoice? duplicateFrom;
 
-  const AddInvoiceScreen({super.key, this.invoiceToEdit});
+  const AddInvoiceScreen({super.key, this.invoiceToEdit, this.duplicateFrom});
 
   @override
   State<AddInvoiceScreen> createState() => _AddInvoiceScreenState();
@@ -33,29 +47,35 @@ class AddInvoiceScreen extends StatefulWidget {
 class _ItemRow {
   final String id;
   final TextEditingController itemController = TextEditingController();
+  final FocusNode itemFocus = FocusNode();
   final TextEditingController serialController = TextEditingController();
   final TextEditingController descController = TextEditingController();
   final TextEditingController qtyController = TextEditingController();
   final TextEditingController priceController = TextEditingController();
-  final TextEditingController discController = TextEditingController(text: '0');
+  final TextEditingController discController = TextEditingController();
+  final TextEditingController discAmtController = TextEditingController();
   double taxPercent;
   String unit;
+  bool priceIncludesTax = false; // PRICE/UNIT "With Tax"
   String? newProductId; // set when picked from the New Products list
+  String? linkedName;
   int maxQty = 0; // stock left for that product (0 = unknown / free-typed)
 
   _ItemRow({required this.id, this.unit = 'NONE', this.taxPercent = 0});
 
   double get qty => double.tryParse(qtyController.text.trim()) ?? 0;
-  double get price => double.tryParse(priceController.text.trim()) ?? 0;
+  double get enteredPrice => double.tryParse(priceController.text.trim()) ?? 0;
+  double get netUnitPrice =>
+      priceIncludesTax ? enteredPrice / (1 + taxPercent / 100) : enteredPrice;
   double get discPercent => double.tryParse(discController.text.trim()) ?? 0;
-  double get gross => qty * price;
+  double get gross => qty * netUnitPrice;
   double get discAmount => gross * (discPercent / 100);
   double get taxable => gross - discAmount;
   double get taxAmount => taxable * (taxPercent / 100);
   double get amount => taxable + taxAmount;
 
   bool get isEmpty =>
-      itemController.text.trim().isEmpty && qty == 0 && price == 0;
+      itemController.text.trim().isEmpty && qty == 0 && enteredPrice == 0;
 
   InvoiceLineItem toLineItem() => InvoiceLineItem(
     id: id,
@@ -63,9 +83,12 @@ class _ItemRow {
     hsnCode: serialController.text.trim().isEmpty
         ? null
         : serialController.text.trim(),
+    skuCode: descController.text.trim().isEmpty
+        ? null
+        : descController.text.trim(),
     quantity: qty.round(),
     unit: unit,
-    unitPrice: price,
+    unitPrice: double.parse(netUnitPrice.toStringAsFixed(4)),
     discountPercent: discPercent,
     taxPercent: taxPercent,
     newProductId: newProductId,
@@ -73,11 +96,13 @@ class _ItemRow {
 
   void dispose() {
     itemController.dispose();
+    itemFocus.dispose();
     serialController.dispose();
     descController.dispose();
     qtyController.dispose();
     priceController.dispose();
     discController.dispose();
+    discAmtController.dispose();
   }
 }
 
@@ -85,6 +110,8 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
   final _formKey = GlobalKey<FormState>();
   final InvoiceService _invoiceService = InvoiceService();
 
+  final _partyController = TextEditingController();
+  final _partyFocus = FocusNode();
   final _invoiceNoController = TextEditingController();
   final _phoneController = TextEditingController();
   final _emailController = TextEditingController();
@@ -92,47 +119,34 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
   final _billingAddressController = TextEditingController();
   final _shippingAddressController = TextEditingController();
   final _shippingController = TextEditingController(text: '0');
-  double _shippingTaxRate = 0; // optional GST % on the shipping charge
   final _termsNotesController =
   TextEditingController(text: 'Thanks for doing business with us!');
   final _descriptionController = TextEditingController();
   final _bankDetailsController = TextEditingController();
+  final _receivedController = TextEditingController(text: '0');
   DateTime _invoiceDate = DateTime.now();
 
-  String _customerName = '';
+  double _shippingTaxRate = 0;
   List<CustomerDetails> _customerSuggestions = [];
   List<SellableNewProduct> _productSuggestions = [];
 
   String _paymentMode = kDefaultPaymentMode;
-
-  // Payment received? Paid / Not Paid are mutually exclusive checkboxes.
-  // When Paid, the "Amount Received" field defaults to the invoice total
-  // but can be lowered for a partial payment.
-  bool _isPaid = true;
-  bool _receivedEdited = false;
-  final _receivedController = TextEditingController();
-  // Which branch this invoice belongs to. Previously there was no field for
-  // this at all, so every new invoice silently saved branch: null — which
-  // is why filtering Reports by "CDA Admin" or "CDA Ops" always showed 0
-  // invoices even though "All Branches" showed the real count.
+  bool _isCash = true; // Credit ⬤ Cash toggle (Cash = fully paid now)
+  bool _priceWithTax = false; // PRICE/UNIT header dropdown
   String _selectedBranch = kBranch1;
   String _stateOfSupply = 'Tamil Nadu';
   String _termsTitle = 'Sale Invoice';
   bool _roundOffEnabled = true;
   bool _showDescriptionField = false;
+  bool _showBankField = false;
+  bool _showBillingDetails = false;
 
   final List<_ItemRow> _rows = [];
   int _rowSeq = 0;
 
   bool _isSaving = false;
   bool get _isEditMode => widget.invoiceToEdit != null;
-
-  // Invoice numbers are auto-generated per new invoice (sequential, based on
-  // the highest existing number) so the field is locked while that's in
-  // progress and stays locked afterwards — unless generation fails, in
-  // which case we fall back to letting the user type one in manually.
   bool _invoiceNoAutoGenerating = false;
-  bool _invoiceNoAutoFailed = false;
 
   static const List<String> _termsTitles = [
     'Sale Invoice',
@@ -144,6 +158,11 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
   static const List<String> _units = [
     'NONE', 'PCS', 'BOX', 'KG', 'GM', 'LITRE', 'ML', 'DOZEN', 'PACK', 'METER', 'SET',
   ];
+
+  static const Map<String, String> _npUnitToSale = {
+    'Pcs': 'PCS', 'Set': 'SET', 'Box': 'BOX', 'Kg': 'KG', 'Gram': 'GM',
+    'Meter': 'METER', 'Litre': 'LITRE',
+  };
 
   static const List<String> _indianStates = [
     'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh',
@@ -157,73 +176,92 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
 
   static const List<double> _taxRates = [0, 5, 12, 18, 28];
 
-  // ── Design tokens (matches the rest of the app's screens) ───────────────
-  static const Color kNavy = Color(0xFF0A1628);
-  static const Color kTeal = Color(0xFF00D4AA);
-  static const Color kCoral = Color(0xFFFF6B6B);
-  static const Color kAmber = Color(0xFFFFB800);
-  static const Color kSurface = Color(0xFFF0F4F8);
+  // ── Vyapar-style light theme tokens ─────────────────────────────────
+  static const Color kBg = Color(0xFFF4F6F9);
+  static const Color kTabBar = Color(0xFFECEEF1);
+  static const Color kRed = Color(0xFFE94D5F);
+  static const Color kBlue = Color(0xFF2F6FE4);
+  static const Color kGreen = Color(0xFF00B894);
+  static const Color kBorder = Color(0xFFE3E7EE);
+  static const Color kHeaderBg = Color(0xFFF7F9FC);
+  static const Color kTextDark = Color(0xFF1F2937);
+  static const Color kTextSub = Color(0xFF6B7280);
+  static const Color kTextMute = Color(0xFF9CA3AF);
 
-  Color get _accent => _isEditMode ? kAmber : kTeal;
-
-  bool get _isKnownCustomer {
-    final n = _customerName.trim().toLowerCase();
-    return n.isNotEmpty && _customerSuggestions.any((c) => c.name.trim().toLowerCase() == n);
-  }
-
+  // ═══════════════════════════════════════════════════════════════════
+  // INIT
+  // ═══════════════════════════════════════════════════════════════════
   @override
   void initState() {
     super.initState();
-    if (_isEditMode) {
-      final inv = widget.invoiceToEdit!;
-      _invoiceNoController.text = inv.invoiceNo;
-      _customerName = inv.customer?.name ?? inv.vendorName;
+    final src = widget.invoiceToEdit ?? widget.duplicateFrom;
+    final dup = !_isEditMode && widget.duplicateFrom != null;
+    if (src != null) {
+      final inv = src;
+      if (!dup) _invoiceNoController.text = inv.invoiceNo;
+      _partyController.text = inv.customer?.name ?? inv.vendorName;
       _phoneController.text = inv.customer?.phone ?? '';
       _emailController.text = inv.customer?.email ?? '';
       _gstinController.text = inv.customer?.gstin ?? '';
       _billingAddressController.text = inv.customer?.billingAddress ?? '';
       _shippingAddressController.text = inv.customer?.shippingAddress ?? '';
+      _showBillingDetails = _billingAddressController.text.isNotEmpty ||
+          _gstinController.text.isNotEmpty;
       _stateOfSupply = inv.customer?.placeOfSupply ?? 'Tamil Nadu';
+      if (!_indianStates.contains(_stateOfSupply)) _stateOfSupply = 'Tamil Nadu';
       _paymentMode = resolvePaymentMode(inv.paymentMode);
-      _isPaid = inv.amountPaid > 0;
-      _receivedEdited = true;
-      _receivedController.text = inv.amountPaid.toStringAsFixed(2);
+      _isCash = dup ? true : inv.status == 'Paid';
+      _receivedController.text = dup ? '0' : inv.amountPaid.toStringAsFixed(2);
       _selectedBranch = normalizeBranch(inv.branch) ?? kBranch1;
-      _termsTitle = inv.termsTitle;
+      _termsTitle = _termsTitles.contains(inv.termsTitle) ? inv.termsTitle : 'Sale Invoice';
       _termsNotesController.text = inv.termsNotes ?? _termsNotesController.text;
       _descriptionController.text = inv.notes ?? '';
       _bankDetailsController.text = inv.bankDetails ?? '';
       _showDescriptionField = (inv.notes ?? '').isNotEmpty;
-      _shippingController.text = inv.shipping.toStringAsFixed(2);
+      _showBankField = (inv.bankDetails ?? '').isNotEmpty;
+      _shippingController.text = inv.shipping.toStringAsFixed(0);
       _shippingTaxRate = inv.shippingTaxRate;
       _roundOffEnabled = inv.roundOffEnabled;
-      _invoiceDate = inv.purchaseDateTime ?? DateTime.now();
+      _invoiceDate = dup ? DateTime.now() : (inv.purchaseDateTime ?? DateTime.now());
 
       if (inv.usesLineItems) {
         for (final li in inv.lineItems) {
-          final row = _ItemRow(id: li.id, unit: li.unit, taxPercent: li.taxPercent)
-            ..newProductId = li.newProductId;
+          final row = _ItemRow(
+            id: dup ? 'row_${_rowSeq++}_${DateTime.now().microsecondsSinceEpoch}' : li.id,
+            unit: _units.contains(li.unit) ? li.unit : 'NONE',
+            taxPercent: _taxRates.contains(li.taxPercent) ? li.taxPercent : 0,
+          )
+            ..newProductId = li.newProductId
+            ..linkedName = li.newProductId != null ? li.description : null;
           row.itemController.text = li.description;
           row.serialController.text = li.hsnCode ?? '';
+          row.descController.text = li.skuCode ?? '';
           row.qtyController.text = li.quantity.toString();
-          row.priceController.text = li.unitPrice.toStringAsFixed(2);
-          row.discController.text = li.discountPercent.toStringAsFixed(0);
+          row.priceController.text = _num(li.unitPrice);
+          row.discController.text = li.discountPercent == 0 ? '' : _num(li.discountPercent);
           _rows.add(row);
         }
       } else if (inv.productName.isNotEmpty) {
         final row = _ItemRow(id: 'row_${_rowSeq++}');
         row.itemController.text = inv.productName;
         row.qtyController.text = inv.quantity.toString();
-        row.priceController.text = inv.amount.toStringAsFixed(2);
+        row.priceController.text = _num(inv.amount);
         _rows.add(row);
       }
+      _rowSeq = _rows.length + 1;
     }
     while (_rows.length < 2) {
-      _rows.add(_ItemRow(id: 'row_${_rowSeq++}'));
+      _rows.add(_ItemRow(id: 'row_${_rowSeq++}_${DateTime.now().microsecondsSinceEpoch}'));
+    }
+    for (final r in _rows) {
+      _syncDiscAmt(r);
     }
     if (!_isEditMode) _invoiceNoAutoGenerating = true;
     _loadSuggestions();
   }
+
+  static String _num(double v) =>
+      v % 1 == 0 ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
 
   Future<void> _loadSuggestions() async {
     try {
@@ -231,14 +269,15 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
       final products = await NewProductSaleService.getSellableProducts(
         excludeInvoiceId: widget.invoiceToEdit?.id,
       );
-      // Stock left per product (used for qty validation).
       final left = {for (final p in products) p.product.productId: p.remaining};
       for (final r in _rows) {
         if (r.newProductId != null) r.maxQty = left[r.newProductId] ?? 0;
       }
       if (!_isEditMode) {
         final nextNo = await _invoiceService.suggestNextInvoiceNumber();
-        if (mounted) _invoiceNoController.text = nextNo;
+        if (mounted && _invoiceNoController.text.trim().isEmpty) {
+          _invoiceNoController.text = nextNo;
+        }
       }
       if (mounted) {
         setState(() {
@@ -248,42 +287,14 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
         });
       }
     } catch (_) {
-      // Auto-generation failed (e.g. offline) — fall back to manual entry
-      // for this field instead of leaving it stuck and empty.
-      if (mounted) {
-        setState(() {
-          _invoiceNoAutoGenerating = false;
-          _invoiceNoAutoFailed = true;
-        });
-      }
-    }
-  }
-
-  Future<void> _regenerateInvoiceNo() async {
-    setState(() {
-      _invoiceNoAutoGenerating = true;
-      _invoiceNoAutoFailed = false;
-    });
-    try {
-      final nextNo = await _invoiceService.suggestNextInvoiceNumber(forceRefresh: true);
-      if (mounted) {
-        setState(() {
-          _invoiceNoController.text = nextNo;
-          _invoiceNoAutoGenerating = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          _invoiceNoAutoGenerating = false;
-          _invoiceNoAutoFailed = true;
-        });
-      }
+      if (mounted) setState(() => _invoiceNoAutoGenerating = false);
     }
   }
 
   @override
   void dispose() {
+    _partyController.dispose();
+    _partyFocus.dispose();
     _invoiceNoController.dispose();
     _phoneController.dispose();
     _emailController.dispose();
@@ -301,90 +312,123 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
     super.dispose();
   }
 
-  // ── Totals ────────────────────────────────────────────────────────────
+  // ═══════════════════════════════════════════════════════════════════
+  // TOTALS
+  // ═══════════════════════════════════════════════════════════════════
   List<_ItemRow> get _validRows => _rows.where((r) => !r.isEmpty).toList();
-  double get _itemsTotalQty => _validRows.fold(0.0, (s, r) => s + r.qty);
-  double get _subtotal => _validRows.fold(0.0, (s, r) => s + r.taxable);
-  double get _taxTotal => _validRows.fold(0.0, (s, r) => s + r.taxAmount);
+  double get _totalQty => _validRows.fold(0.0, (s, r) => s + r.qty);
+  double get _totalDisc => _validRows.fold(0.0, (s, r) => s + r.discAmount);
+  double get _totalTax => _validRows.fold(0.0, (s, r) => s + r.taxAmount);
+  double get _itemsAmount => _validRows.fold(0.0, (s, r) => s + r.amount);
   double get _shipping => double.tryParse(_shippingController.text.trim()) ?? 0;
   double get _shippingTaxAmount => _shipping * _shippingTaxRate / 100;
-  double get _preRoundTotal => _subtotal + _taxTotal + _shipping + _shippingTaxAmount;
+  double get _preRoundTotal => _itemsAmount + _shipping + _shippingTaxAmount;
   double get _roundOffAmount =>
       _roundOffEnabled ? (_preRoundTotal.roundToDouble() - _preRoundTotal) : 0.0;
   double get _grandTotal => _preRoundTotal + _roundOffAmount;
   double get _amountReceived {
-    if (!_isPaid) return 0.0;
-    final v = _receivedEdited
-        ? (double.tryParse(_receivedController.text.trim()) ?? 0.0)
-        : _grandTotal;
+    if (_isCash) return _grandTotal;
+    final v = double.tryParse(_receivedController.text.trim()) ?? 0.0;
     return v.clamp(0.0, _grandTotal).toDouble();
   }
-  double get _balance => (_grandTotal - _amountReceived).clamp(0.0, double.infinity).toDouble();
+
+  double get _balance =>
+      (_grandTotal - _amountReceived).clamp(0.0, double.infinity).toDouble();
+
+  void _recalc() => setState(() {});
+
+  void _syncDiscAmt(_ItemRow r) {
+    r.discAmtController.text = r.discAmount == 0 ? '' : r.discAmount.toStringAsFixed(2);
+  }
 
   void _addRow() {
-    setState(() => _rows.add(_ItemRow(id: 'row_${_rowSeq++}')));
+    setState(() => _rows.add(
+        _ItemRow(id: 'row_${_rowSeq++}_${DateTime.now().microsecondsSinceEpoch}')
+          ..priceIncludesTax = _priceWithTax));
   }
 
   void _removeRow(_ItemRow row) {
-    if (_rows.length <= 1) return;
     setState(() {
+      if (_rows.length <= 1) {
+        // keep one row, just clear it
+        row.itemController.clear();
+        row.qtyController.clear();
+        row.priceController.clear();
+        row.discController.clear();
+        row.discAmtController.clear();
+        row.serialController.clear();
+        row.descController.clear();
+        row.newProductId = null;
+        row.linkedName = null;
+        row.maxQty = 0;
+        return;
+      }
       _rows.remove(row);
       row.dispose();
     });
   }
 
-  Future<void> _pickInvoiceDate() async {
-    // Date is stamped automatically — not editable.
+  void _setPriceWithTax(bool v) {
+    setState(() {
+      _priceWithTax = v;
+      for (final r in _rows) {
+        r.priceIncludesTax = v;
+        _syncDiscAmt(r);
+      }
+    });
   }
 
+  String _fmtDate(DateTime d) =>
+      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+
+  // ═══════════════════════════════════════════════════════════════════
+  // BUILD INVOICE + SAVE
+  // ═══════════════════════════════════════════════════════════════════
   Invoice _buildInvoiceFromForm() {
     final lineItems = _validRows.map((r) => r.toLineItem()).toList();
+    final customerName = _partyController.text.trim();
 
-    // Payment is recorded only when "Paid" is ticked. The received amount
-    // defaults to the full total but may be partial. "Not Paid" saves the
-    // invoice with no payment (balance = full total). On edit we reuse the
-    // original payment's id/date so re-saving keeps things consistent.
     final existingPayment =
     (_isEditMode && widget.invoiceToEdit!.payments.isNotEmpty)
         ? widget.invoiceToEdit!.payments.first
         : null;
     final received = _amountReceived;
-    final payments = (_isPaid && received > 0)
+    final payments = received > 0
         ? [
       PaymentRecord(
-        id: existingPayment?.id ?? 'pay_${DateTime.now().millisecondsSinceEpoch}',
+        id: existingPayment?.id ??
+            'pay_${DateTime.now().millisecondsSinceEpoch}',
         amount: received,
         date: existingPayment?.date ?? _invoiceDate,
         method: _paymentMode,
       )
     ]
         : <PaymentRecord>[];
-    final fullyPaid = _isPaid && (_grandTotal - received) <= 0.01;
+    final fullyPaid = (_grandTotal - received) <= 0.01;
+
+    String? t(TextEditingController c) =>
+        c.text.trim().isEmpty ? null : c.text.trim();
 
     return Invoice(
       id: widget.invoiceToEdit?.id,
       invoiceNo: _invoiceNoController.text.trim(),
-      vendorName: _customerName.trim(),
+      vendorName: customerName,
       purchaseDate:
       '${_invoiceDate.day.toString().padLeft(2, '0')}-${_invoiceDate.month.toString().padLeft(2, '0')}-${_invoiceDate.year}',
       status: fullyPaid ? 'Paid' : 'Pending',
-      notes: _descriptionController.text.trim().isEmpty
-          ? null
-          : _descriptionController.text.trim(),
+      notes: t(_descriptionController),
       lineItems: lineItems,
       customer: CustomerDetails(
-        name: _customerName.trim(),
-        phone: _phoneController.text.trim().isEmpty ? null : _phoneController.text.trim(),
-        email: _emailController.text.trim().isEmpty ? null : _emailController.text.trim(),
-        gstin: _gstinController.text.trim().isEmpty ? null : _gstinController.text.trim().toUpperCase(),
-        billingAddress: _billingAddressController.text.trim().isEmpty ? null : _billingAddressController.text.trim(),
-        shippingAddress: _shippingAddressController.text.trim().isEmpty ? null : _shippingAddressController.text.trim(),
+        name: customerName,
+        phone: t(_phoneController),
+        email: t(_emailController),
+        gstin: t(_gstinController)?.toUpperCase(),
+        billingAddress: t(_billingAddressController),
+        shippingAddress: t(_shippingAddressController),
         placeOfSupply: _stateOfSupply,
       ),
       gstEnabled: false,
       payments: payments,
-      // Stamp the signed-in user on NEW invoices (was left null, which is why
-      // the "All Users" filter had nobody to list).
       addedBy: widget.invoiceToEdit?.addedBy ?? CurrentUserService.nameSync,
       addedAt: _isEditMode ? widget.invoiceToEdit!.addedAt : DateTime.now(),
       branch: _selectedBranch,
@@ -393,34 +437,44 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
       shippingTaxRate: _shippingTaxRate,
       roundOffEnabled: _roundOffEnabled,
       termsTitle: _termsTitle,
-      termsNotes: _termsNotesController.text.trim().isEmpty
-          ? null
-          : _termsNotesController.text.trim(),
-      bankDetails: _bankDetailsController.text.trim().isEmpty
-          ? null
-          : _bankDetailsController.text.trim(),
+      termsNotes: t(_termsNotesController),
+      bankDetails: t(_bankDetailsController),
     );
   }
 
   Future<void> _saveInvoice() async {
-    if (!_formKey.currentState!.validate()) return;
-    if (_customerName.trim().isEmpty) {
-      _showSnack('Customer name is required', isError: true);
+    if (_partyController.text.trim().isEmpty) {
+      _showSnack('Party name is required', isError: true);
+      _partyFocus.requestFocus();
+      return;
+    }
+    final emailErr = EmailIdField.problem(_emailController.text);
+    if (emailErr != null) {
+      _showSnack(emailErr, isError: true);
       return;
     }
     if (_validRows.isEmpty) {
       _showSnack('Add at least one item', isError: true);
       return;
     }
-
     for (final r in _validRows) {
-      if (r.newProductId != null && r.qty > r.maxQty) {
-        _showSnack(
-          '"${r.itemController.text.trim()}" – only ${r.maxQty} in stock',
-          isError: true,
-        );
+      if (r.itemController.text.trim().isEmpty) {
+        _showSnack('Item name missing in a row', isError: true);
         return;
       }
+      if (r.qty <= 0) {
+        _showSnack('"${r.itemController.text.trim()}" – enter qty', isError: true);
+        return;
+      }
+      if (r.newProductId != null && r.qty > r.maxQty) {
+        _showSnack('"${r.itemController.text.trim()}" – only ${r.maxQty} in stock',
+            isError: true);
+        return;
+      }
+    }
+    if (_invoiceNoController.text.trim().isEmpty) {
+      _showSnack('Invoice number is required', isError: true);
+      return;
     }
 
     setState(() => _isSaving = true);
@@ -442,26 +496,23 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
       }
 
       final invoice = _buildInvoiceFromForm();
-      Invoice saved;
-      if (_isEditMode) {
-        saved = await _invoiceService.updateInvoice(invoice);
-      } else {
-        saved = await _invoiceService.createInvoice(invoice);
-      }
-      // Mark the sold New Products so they leave the Item list and show
-      // up in History.
+      final Invoice saved = _isEditMode
+          ? await _invoiceService.updateInvoice(invoice)
+          : await _invoiceService.createInvoice(invoice);
+
+      // Stock OUT -> New Products qty down, removed at 0.
       try {
         await NewProductSaleService.recordSales(saved);
         NewProductService.clearCache();
       } catch (e) {
-        // Do NOT hide this: if stock update fails the New Products list
-        // would stay unchanged without any sign of why.
         debugPrint('New product stock update failed: $e');
-        if (mounted) _showSnack('Invoice saved, but New Product stock update failed: $e', isError: true);
+        if (mounted) {
+          _showSnack('Sale saved, but New Product stock update failed: $e', isError: true);
+        }
       }
 
       if (mounted) {
-        _showSnack(_isEditMode ? 'Invoice updated successfully' : 'Invoice created successfully');
+        _showSnack(_isEditMode ? 'Sale updated successfully' : 'Sale saved successfully');
         await Future.delayed(const Duration(milliseconds: 600));
         if (mounted) Navigator.pop(context, true);
       }
@@ -479,6 +530,29 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
     }
     final invoice = _buildInvoiceFromForm();
     await Printing.layoutPdf(onLayout: (format) => InvoicePdfService.generate(invoice));
+  }
+
+  Future<void> _sharePdf() async {
+    if (_validRows.isEmpty) {
+      _showSnack('Add at least one item before sharing', isError: true);
+      return;
+    }
+    final invoice = _buildInvoiceFromForm();
+    final bytes = await InvoicePdfService.generate(invoice);
+    final no = invoice.invoiceNo.isEmpty ? 'Sale' : invoice.invoiceNo;
+    await Printing.sharePdf(bytes: bytes, filename: 'Invoice_$no.pdf');
+  }
+
+  void _showSnack(String msg, {bool isError = false}) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        backgroundColor: isError ? kRed : kGreen,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        margin: const EdgeInsets.all(12),
+      ),
+    );
   }
 
   // ── History: which New Products were sold (and on which invoice) ───────
@@ -504,7 +578,7 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
             return Column(children: [
               const SizedBox(height: 12),
               const Text('Sold New Products',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: kNavy)),
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: kTextDark)),
               const SizedBox(height: 8),
               Expanded(
                 child: list.isEmpty
@@ -526,21 +600,20 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
                     }
                     return ListTile(
                       dense: true,
-                      leading: const Icon(Icons.check_circle_rounded, color: kTeal),
+                      leading: const Icon(Icons.check_circle_rounded, color: kGreen),
                       title: Text(x.productName,
-                          style: const TextStyle(fontWeight: FontWeight.w700, color: kNavy)),
+                          style: const TextStyle(fontWeight: FontWeight.w700, color: kTextDark)),
                       isThreeLine: true,
-                      subtitle: Text(
-                          'Customer: ${x.customerName}\n${x.invoiceNo}  •  $date',
-                          style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+                      subtitle: Text('Customer: ${x.customerName}\n${x.invoiceNo}  •  $date',
+                          style: const TextStyle(fontSize: 12, color: kTextSub)),
                       trailing: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
                           Text('Qty ${x.quantity}',
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kNavy)),
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kTextDark)),
                           Text('₹${x.unitPrice.toStringAsFixed(2)}',
-                              style: const TextStyle(fontSize: 12, color: kNavy)),
+                              style: const TextStyle(fontSize: 12, color: kTextDark)),
                         ],
                       ),
                     );
@@ -554,1096 +627,1333 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
     );
   }
 
-  void _showSnack(String msg, {bool isError = false}) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(children: [
-          Icon(isError ? Icons.error_outline : Icons.check_circle_outline,
-              color: Colors.white, size: 18),
-          const SizedBox(width: 8),
-          Expanded(child: Text(msg)),
-        ]),
-        backgroundColor: isError ? kCoral : const Color(0xFF00B894),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        margin: const EdgeInsets.all(12),
-      ),
-    );
-  }
-
-  // ═══════════════════════════════════════════════════════════════════════
-  //  BUILD
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════
+  // BUILD
+  // ═══════════════════════════════════════════════════════════════════
   @override
   Widget build(BuildContext context) {
-    final accentColor = _accent;
-
     return Scaffold(
-      backgroundColor: kSurface,
-      appBar: AppBar(
-        backgroundColor: kNavy,
-        foregroundColor: Colors.white,
-        elevation: 0,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_rounded, size: 20),
-          onPressed: () => Navigator.pop(context),
-        ),
-        title: Text(
-          _isEditMode ? 'Edit Invoice' : 'New Sale',
-          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
-        ),
-        actions: [
-          TextButton.icon(
-            onPressed: _showSoldHistory,
-            icon: const Icon(Icons.history_rounded, size: 18, color: Colors.white),
-            label: const Text('History',
-                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-          ),
-          const SizedBox(width: 4),
-        ],
-      ),
-      body: Form(
-        key: _formKey,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-          children: [
-            _paymentModeToggle(),
-            const SizedBox(height: 12),
-            _branchSelector(),
-            const SizedBox(height: 20),
-
-            _sectionLabel('CUSTOMER'),
-            const SizedBox(height: 10),
-            _card(children: [
-              _customerAutocomplete(accentColor),
-              if (_customerName.trim().isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6, left: 4),
-                  child: Text(
-                    _isKnownCustomer
-                        ? 'Saved customer — details auto-filled'
-                        : 'New customer — will be saved automatically',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: _isKnownCustomer ? const Color(0xFF00896F) : Colors.grey.shade500,
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 14),
-              _field(
-                controller: _phoneController,
-                label: 'Phone No.',
-                hint: 'e.g. 98765 43210',
-                icon: Icons.call_outlined,
-                keyboardType: TextInputType.phone,
-                accentColor: accentColor,
-              ),
-              const SizedBox(height: 14),
-              _field(
-                controller: _emailController,
-                label: 'Email',
-                hint: 'e.g. customer@email.com',
-                icon: Icons.email_outlined,
-                keyboardType: TextInputType.emailAddress,
-                accentColor: accentColor,
-              ),
-              const SizedBox(height: 14),
-              _field(
-                controller: _gstinController,
-                label: 'GSTIN',
-                hint: '15-character GST number',
-                icon: Icons.badge_outlined,
-                capitalization: TextCapitalization.characters,
-                accentColor: accentColor,
-              ),
-              const SizedBox(height: 14),
-              _field(
-                controller: _billingAddressController,
-                label: 'Billing Address',
-                hint: 'Street, city, pincode',
-                icon: Icons.home_outlined,
-                capitalization: TextCapitalization.sentences,
-                maxLines: 2,
-                accentColor: accentColor,
-              ),
-              const SizedBox(height: 14),
-              _field(
-                controller: _shippingAddressController,
-                label: 'Shipping Address',
-                hint: 'Street, city, pincode',
-                icon: Icons.local_shipping_outlined,
-                capitalization: TextCapitalization.sentences,
-                maxLines: 2,
-                accentColor: accentColor,
-              ),
-            ]),
-
-            const SizedBox(height: 20),
-            _sectionLabel('INVOICE DETAILS'),
-            const SizedBox(height: 10),
-            _card(children: [
-              _field(
-                controller: _invoiceNoController,
-                label: _isEditMode ? 'Invoice Number' : 'Invoice Number (auto-generated)',
-                hint: _invoiceNoAutoGenerating ? 'Generating…' : 'e.g. 001',
-                icon: Icons.tag_rounded,
-                accentColor: accentColor,
-                readOnly: !_isEditMode && !_invoiceNoAutoFailed,
-                validator: (v) => (v == null || v.trim().isEmpty) ? 'Required' : null,
-                suffixIcon: _isEditMode
-                    ? null
-                    : (_invoiceNoAutoGenerating
-                    ? const Padding(
-                  padding: EdgeInsets.all(14),
-                  child: SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                )
-                    : IconButton(
-                  icon: Icon(Icons.refresh_rounded, size: 20, color: Colors.grey.shade500),
-                  tooltip: 'Regenerate number',
-                  onPressed: _regenerateInvoiceNo,
-                )),
-              ),
-              if (!_isEditMode && _invoiceNoAutoFailed)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6, left: 4),
-                  child: Text(
-                    'Could not auto-generate a number — enter one manually.',
-                    style: TextStyle(fontSize: 12, color: kCoral),
-                  ),
-                ),
-              const SizedBox(height: 14),
-              GestureDetector(
-                onTap: _pickInvoiceDate,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade50,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: accentColor, width: 1.5),
-                  ),
-                  child: Row(children: [
-                    Icon(Icons.calendar_today_rounded, size: 18, color: accentColor),
-                    const SizedBox(width: 10),
-                    Text(
-                      'Invoice Date: ${_invoiceDate.day.toString().padLeft(2, '0')}-${_invoiceDate.month.toString().padLeft(2, '0')}-${_invoiceDate.year}',
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy),
-                    ),
-                    const Spacer(),
-                    Icon(Icons.keyboard_arrow_down_rounded, color: Colors.grey.shade400),
-                  ]),
-                ),
-              ),
-              const SizedBox(height: 14),
-              _stateDropdown(accentColor),
-            ]),
-
-            const SizedBox(height: 20),
-            Row(children: [
-              _sectionLabel('ITEMS'),
-              const Spacer(),
-              Text('${_validRows.length} item(s)',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.grey.shade500)),
-            ]),
-            const SizedBox(height: 10),
-            ..._rows.asMap().entries.map((e) => Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: _itemRowCard(e.value, e.key + 1, accentColor),
-            )),
-            OutlinedButton.icon(
-              onPressed: _addRow,
-              icon: const Icon(Icons.add_rounded, size: 18),
-              label: const Text('ADD ROW'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: accentColor,
-                side: BorderSide(color: accentColor),
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                minimumSize: const Size.fromHeight(44),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              ),
+      backgroundColor: kBg,
+      body: SafeArea(
+        child: Theme(
+          data: Theme.of(context).copyWith(
+            brightness: Brightness.light,
+            colorScheme: Theme.of(context).colorScheme.copyWith(
+              brightness: Brightness.light,
+              primary: kBlue,
+              onSurface: kTextDark,
+              surface: Colors.white,
             ),
-            const SizedBox(height: 12),
-            _itemsTotalsBar(),
-
-            const SizedBox(height: 20),
-            _sectionLabel('TERMS & CONDITIONS'),
-            const SizedBox(height: 10),
-            _card(children: [
-              _termsTitleDropdown(accentColor),
-              const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade50,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.grey.shade200),
-                ),
-                child: TextFormField(
-                  controller: _termsNotesController,
-                  maxLines: 2,
-                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: kNavy),
-                  decoration: const InputDecoration(border: InputBorder.none, isDense: true),
-                ),
-              ),
-              const SizedBox(height: 14),
-              _attachmentButtons(accentColor),
-              if (_showDescriptionField) ...[
-                const SizedBox(height: 14),
-                _field(
-                  controller: _descriptionController,
-                  label: 'Description',
-                  hint: 'Add extra invoice description…',
-                  icon: Icons.notes_rounded,
-                  accentColor: accentColor,
-                ),
-              ],
-            ]),
-
-            const SizedBox(height: 20),
-            _sectionLabel('BANK DETAILS'),
-            const SizedBox(height: 10),
-            _card(children: [
-              _field(
-                controller: _bankDetailsController,
-                label: 'Bank Details',
-                hint: 'Bank name, A/C no., IFSC, account holder',
-                icon: Icons.account_balance_outlined,
-                capitalization: TextCapitalization.characters,
-                maxLines: 4,
-                accentColor: accentColor,
-              ),
-            ]),
-
-            const SizedBox(height: 20),
-            _sectionLabel('PAYMENT SUMMARY'),
-            const SizedBox(height: 10),
-            _card(children: [
-              _field(
-                controller: _shippingController,
-                label: 'Shipping Charge',
-                hint: '0.00',
-                icon: Icons.local_shipping_outlined,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                accentColor: accentColor,
-              ),
-              const SizedBox(height: 14),
-              DropdownButtonFormField<double>(
-                value: _taxRates.contains(_shippingTaxRate) ? _shippingTaxRate : 0,
-                isExpanded: true,
-                dropdownColor: Colors.white,
-                icon: Icon(Icons.keyboard_arrow_down_rounded, size: 20, color: Colors.grey.shade400),
-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: kNavy),
-                decoration: InputDecoration(
-                  labelText: 'Shipping Tax (optional)',
-                  labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 14),
-                  prefixIcon: Icon(Icons.percent_rounded, size: 20, color: Colors.grey.shade400),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-                  enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-                  focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: accentColor, width: 1.5)),
-                  filled: true,
-                  fillColor: Colors.grey.shade50,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                ),
-                items: _taxRates
-                    .map((t) => DropdownMenuItem(
-                  value: t,
-                  child: Text(t == 0 ? 'None' : 'GST ${t.toStringAsFixed(0)}%',
-                      style: const TextStyle(fontSize: 14, color: kNavy)),
-                ))
-                    .toList(),
-                onChanged: (v) => setState(() => _shippingTaxRate = v ?? 0),
-              ),
-              if (_shippingTaxRate > 0)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8, left: 4),
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    child: Text('Shipping tax  +${_shippingTaxAmount.toStringAsFixed(2)}',
-                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.grey.shade600)),
+            textTheme: Theme.of(context)
+                .textTheme
+                .apply(bodyColor: kTextDark, displayColor: kTextDark),
+            iconTheme: const IconThemeData(color: kTextSub),
+            canvasColor: Colors.white,
+            inputDecorationTheme: const InputDecorationTheme(
+              hintStyle: TextStyle(color: kTextMute),
+            ),
+          ),
+          child: Form(
+            key: _formKey,
+            child: Column(children: [
+              _buildTabStrip(),
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                  child: Container(
+                    color: Colors.white,
+                    padding: const EdgeInsets.fromLTRB(18, 16, 18, 20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _buildSaleHeader(),
+                        const SizedBox(height: 18),
+                        _buildPartyAndInvoiceRow(),
+                        const SizedBox(height: 22),
+                        _buildItemTable(),
+                        _buildAddRowAndTotal(),
+                        const SizedBox(height: 22),
+                        _buildBottomSection(),
+                      ],
+                    ),
                   ),
                 ),
-              const SizedBox(height: 14),
-              Row(children: [
-                Checkbox(
-                  value: _roundOffEnabled,
-                  activeColor: accentColor,
-                  onChanged: (v) => setState(() => _roundOffEnabled = v ?? false),
-                ),
-                const Text('Round Off', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy)),
-                const Spacer(),
-                Text(
-                  '${_roundOffAmount >= 0 ? '+' : ''}${_roundOffAmount.toStringAsFixed(2)}',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.grey.shade600),
-                ),
-              ]),
-              const Divider(height: 28),
-              _totalPreview(),
-              const Divider(height: 28),
-              _paymentReceivedSection(accentColor),
+              ),
+              _buildFooterBar(),
             ]),
-
-            const SizedBox(height: 100),
-          ],
+          ),
         ),
       ),
-      bottomNavigationBar: _bottomBar(accentColor),
     );
   }
 
-  // ── Payment mode: Credit / Cash toggle (mirrors the reference screen) ───
-  // Lets the user tag this invoice as CDA Admin or CDA Ops. Without this,
-  // every invoice saved branch: null, so Reports' branch filter (which
-  // matches on this exact field) could never find it under either branch.
-  Widget _branchSelector() {
-    const options = [kBranch1, kBranch2];
+  // ── Tab strip: "Sale #1 ×  ⊕ ............ History ⚙ ⓧ" ────────────────
+  Widget _buildTabStrip() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
+      height: 46,
+      color: kTabBar,
       child: Row(children: [
-        Icon(Icons.location_city_rounded, size: 18, color: Colors.grey.shade500),
-        const SizedBox(width: 8),
-        Text('Branch',
-            style: TextStyle(
-                fontSize: 13, fontWeight: FontWeight.w700, color: Colors.grey.shade700)),
-        const Spacer(),
-        ...options.map((b) {
-          final isSelected = _selectedBranch == b;
-          return Padding(
-            padding: const EdgeInsets.only(left: 8),
-            child: GestureDetector(
-              onTap: () => setState(() => _selectedBranch = b),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 150),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: isSelected ? kTeal : Colors.grey.shade100,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: isSelected ? kTeal : Colors.grey.shade300),
+        IconButton(
+          tooltip: 'Back',
+          icon: const Icon(Icons.arrow_back_rounded, size: 19, color: kTextSub),
+          onPressed: () => Navigator.pop(context),
+        ),
+        Container(
+          margin: const EdgeInsets.only(top: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(8)),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(_isEditMode ? 'Edit Sale' : 'Sale #1',
+                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: kTextDark)),
+            const SizedBox(width: 10),
+            InkWell(
+              onTap: () => Navigator.pop(context),
+              child: const Icon(Icons.close_rounded, size: 15, color: kTextMute),
+            ),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(left: 6, top: 6),
+          child: Tooltip(
+            message: 'New sale',
+            child: InkWell(
+              onTap: _isEditMode
+                  ? null
+                  : () => Navigator.pushReplacement(
+                context,
+                MaterialPageRoute(
+                  settings: const RouteSettings(name: 'Add Invoice'),
+                  builder: (_) => const AddInvoiceScreen(),
                 ),
-                child: Text(
-                  branchDisplayName(b),
-                  style: TextStyle(
-                    color: isSelected ? Colors.white : Colors.grey.shade700,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12.5,
-                  ),
+              ),
+              child: const Icon(Icons.add_circle, size: 20, color: kBlue),
+            ),
+          ),
+        ),
+        const Spacer(),
+        TextButton.icon(
+          onPressed: _showSoldHistory,
+          icon: const Icon(Icons.history_rounded, size: 17, color: kTextSub),
+          label: const Text('History',
+              style: TextStyle(color: kTextSub, fontWeight: FontWeight.w600, fontSize: 12.5)),
+        ),
+        IconButton(
+          tooltip: 'Print',
+          icon: const Icon(Icons.print_outlined, size: 18, color: kTextSub),
+          onPressed: _printInvoice,
+        ),
+        IconButton(
+          tooltip: 'Close',
+          icon: Container(
+            padding: const EdgeInsets.all(2),
+            decoration: const BoxDecoration(color: kTextMute, shape: BoxShape.circle),
+            child: const Icon(Icons.close_rounded, size: 12, color: Colors.white),
+          ),
+          onPressed: () => Navigator.pop(context),
+        ),
+        const SizedBox(width: 6),
+      ]),
+    );
+  }
+
+  // ── "Sale | Credit ⬤ Cash" ──────────────────────────────────────────
+  Widget _buildSaleHeader() {
+    return Row(children: [
+      const Text('Sale',
+          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: kTextDark)),
+      Container(
+        margin: const EdgeInsets.symmetric(horizontal: 12),
+        width: 1,
+        height: 20,
+        color: kBorder,
+      ),
+      GestureDetector(
+        onTap: () => setState(() => _isCash = false),
+        child: Text('Credit',
+            style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: _isCash ? kTextMute : kBlue)),
+      ),
+      const SizedBox(width: 6),
+      SizedBox(
+        height: 28,
+        child: FittedBox(
+          child: Switch(
+            value: _isCash,
+            activeThumbColor: Colors.white,
+            activeTrackColor: kBlue,
+            inactiveThumbColor: Colors.white,
+            inactiveTrackColor: kBlue,
+            trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
+            onChanged: (v) => setState(() {
+              _isCash = v;
+              if (!v && (double.tryParse(_receivedController.text.trim()) ?? 0) >= _grandTotal) {
+                _receivedController.text = '0';
+              }
+            }),
+          ),
+        ),
+      ),
+      const SizedBox(width: 6),
+      GestureDetector(
+        onTap: () => setState(() => _isCash = true),
+        child: Text('Cash',
+            style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: _isCash ? kBlue : kTextMute)),
+      ),
+    ]);
+  }
+
+  InputDecoration _fieldDecoration({String? hint, String? label, EdgeInsets? padding, Widget? suffix}) =>
+      InputDecoration(
+        hintText: hint,
+        labelText: label,
+        labelStyle: const TextStyle(color: kTextSub, fontSize: 12.5),
+        hintStyle: const TextStyle(color: kTextMute, fontSize: 13),
+        isDense: true,
+        suffixIcon: suffix,
+        contentPadding: padding ?? const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: const BorderSide(color: kBorder)),
+        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: const BorderSide(color: kBorder)),
+        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: const BorderSide(color: kBlue)),
+        filled: true,
+        fillColor: Colors.white,
+      );
+
+  // ── Party (left)  +  Invoice No / Date / State / Branch (right) ──────
+  Widget _buildPartyAndInvoiceRow() {
+    return LayoutBuilder(builder: (context, constraints) {
+      final isNarrow = constraints.maxWidth < 760;
+      final party = _partyColumn();
+      final meta = Column(
+        crossAxisAlignment: isNarrow ? CrossAxisAlignment.stretch : CrossAxisAlignment.end,
+        children: [
+          _metaRow('Invoice Number', _invoiceNoField(), isNarrow),
+          const SizedBox(height: 8),
+          _metaRow('Invoice Date', _dateField(), isNarrow),
+          const SizedBox(height: 8),
+          _metaRow('State of supply', _stateDropdown(), isNarrow),
+          const SizedBox(height: 8),
+          _metaRow('Firm / Branch', _branchDropdown(), isNarrow),
+        ],
+      );
+      if (isNarrow) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          party,
+          const SizedBox(height: 16),
+          meta,
+        ]);
+      }
+      return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(flex: 3, child: party),
+        const SizedBox(width: 28),
+        Expanded(flex: 3, child: meta),
+      ]);
+    });
+  }
+
+  Widget _partyColumn() {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(flex: 2, child: _partyAutocomplete()),
+        const SizedBox(width: 10),
+        Expanded(
+          flex: 1,
+          child: TextFormField(
+            controller: _phoneController,
+            keyboardType: TextInputType.phone,
+            style: const TextStyle(color: kTextDark, fontSize: 13),
+            decoration: _fieldDecoration(hint: 'Phone No.'),
+          ),
+        ),
+      ]),
+      const SizedBox(height: 8),
+      Row(children: [
+        Expanded(
+          flex: 2,
+          child: EmailIdField(controller: _emailController, decoration: _fieldDecoration(hint: 'Email ID')),
+        ),
+        const SizedBox(width: 10),
+        const Expanded(flex: 1, child: SizedBox()),
+      ]),
+      if (_partyController.text.trim().isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 5, left: 2),
+          child: Text(
+            _isKnownCustomer ? 'Saved party — details filled' : 'New party — saved automatically',
+            style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: _isKnownCustomer ? kGreen : kTextMute),
+          ),
+        ),
+      const SizedBox(height: 8),
+      InkWell(
+        onTap: () => setState(() => _showBillingDetails = !_showBillingDetails),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(_showBillingDetails ? Icons.remove_rounded : Icons.add_rounded, size: 15, color: kBlue),
+            const SizedBox(width: 4),
+            const Text('Billing Address / GSTIN',
+                style: TextStyle(fontSize: 12, color: kBlue, fontWeight: FontWeight.w700)),
+          ]),
+        ),
+      ),
+      if (_showBillingDetails) ...[
+        const SizedBox(height: 8),
+        TextFormField(
+          controller: _billingAddressController,
+          maxLines: 2,
+          style: const TextStyle(color: kTextDark, fontSize: 13),
+          decoration: _fieldDecoration(label: 'Billing Address'),
+        ),
+        const SizedBox(height: 8),
+        TextFormField(
+          controller: _gstinController,
+          textCapitalization: TextCapitalization.characters,
+          style: const TextStyle(color: kTextDark, fontSize: 13),
+          decoration: _fieldDecoration(label: 'GSTIN'),
+        ),
+      ],
+    ]);
+  }
+
+  bool get _isKnownCustomer {
+    final n = _partyController.text.trim().toLowerCase();
+    return n.isNotEmpty &&
+        _customerSuggestions.any((c) => c.name.trim().toLowerCase() == n);
+  }
+
+  Widget _partyAutocomplete() {
+    return LayoutBuilder(builder: (context, constraints) {
+      return RawAutocomplete<CustomerDetails>(
+        textEditingController: _partyController,
+        focusNode: _partyFocus,
+        displayStringForOption: (c) => c.name,
+        optionsBuilder: (value) {
+          final q = value.text.trim().toLowerCase();
+          if (q.isEmpty) return _customerSuggestions.take(15);
+          return _customerSuggestions.where(
+                (c) => c.name.toLowerCase().contains(q) || (c.phone ?? '').contains(q),
+          );
+        },
+        onSelected: (c) {
+          setState(() {
+            _phoneController.text = c.phone ?? '';
+            _emailController.text = c.email ?? '';
+            _gstinController.text = c.gstin ?? '';
+            _billingAddressController.text = c.billingAddress ?? '';
+            _shippingAddressController.text = c.shippingAddress ?? '';
+            if (_indianStates.contains(c.placeOfSupply)) _stateOfSupply = c.placeOfSupply;
+          });
+        },
+        fieldViewBuilder: (context, controller, focusNode, onSubmit) {
+          return TextFormField(
+            controller: controller,
+            focusNode: focusNode,
+            textCapitalization: TextCapitalization.words,
+            onChanged: (_) => setState(() {}),
+            style: const TextStyle(color: kTextDark, fontSize: 13),
+            decoration: _fieldDecoration(
+              hint: 'Search by Name/Phone *',
+              suffix: const Icon(Icons.keyboard_arrow_down_rounded, color: kTextMute, size: 20),
+            ),
+          );
+        },
+        optionsViewBuilder: (context, onSelected, options) {
+          return Align(
+            alignment: Alignment.topLeft,
+            child: Material(
+              elevation: 4,
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(6),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: 240, maxWidth: constraints.maxWidth),
+                child: ListView.builder(
+                  padding: EdgeInsets.zero,
+                  shrinkWrap: true,
+                  itemCount: options.length,
+                  itemBuilder: (context, index) {
+                    final o = options.elementAt(index);
+                    return InkWell(
+                      onTap: () => onSelected(o),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        child: Row(children: [
+                          const Icon(Icons.person_outline_rounded, size: 17, color: kTextMute),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(o.name,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13, color: kTextDark, fontWeight: FontWeight.w600)),
+                          ),
+                          if ((o.phone ?? '').isNotEmpty)
+                            Text(o.phone!, style: const TextStyle(fontSize: 11.5, color: kTextMute)),
+                        ]),
+                      ),
+                    );
+                  },
                 ),
               ),
             ),
           );
-        }),
-      ]),
-    );
+        },
+      );
+    });
   }
 
-  Widget _paymentModeToggle() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      decoration: BoxDecoration(
-        color: kNavy,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Text('Sale',
-              style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 18)),
-          const SizedBox(height: 12),
-          const Text('PAYMENT MODE',
-              style: TextStyle(
-                color: Colors.white60,
-                fontWeight: FontWeight.w700,
-                fontSize: 11,
-                letterSpacing: 1.0,
-              )),
-          const SizedBox(height: 6),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: DropdownButton<String>(
-              value: _paymentMode,
-              isExpanded: true,
-              dropdownColor: Colors.white,
-              underline: const SizedBox.shrink(),
-              icon: const Icon(Icons.keyboard_arrow_down_rounded, color: kNavy),
-              style: const TextStyle(color: kNavy, fontWeight: FontWeight.w700, fontSize: 13),
-              items: kPaymentModes
-                  .map((m) => DropdownMenuItem<String>(
-                value: m,
-                child: Text(
-                  m,
-                  style: const TextStyle(
-                    color: kNavy,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 13,
-                  ),
-                ),
-              ))
-                  .toList(),
-              onChanged: (v) {
-                if (v != null) setState(() => _paymentMode = v);
-              },
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _paymentReceivedSection(Color accentColor) {
-    if (_isPaid && !_receivedEdited) {
-      _receivedController.text = _grandTotal.toStringAsFixed(2);
+  Widget _metaRow(String label, Widget field, bool isNarrow) {
+    if (isNarrow) {
+      return Row(children: [
+        SizedBox(
+          width: 120,
+          child: Text(label, style: const TextStyle(fontSize: 12.5, color: kTextSub, fontWeight: FontWeight.w500)),
+        ),
+        Expanded(child: field),
+      ]);
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text('PAYMENT RECEIVED?',
-            style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                color: kNavy,
-                letterSpacing: 1.0)),
-        const SizedBox(height: 4),
-        Row(children: [
-          Checkbox(
-            value: _isPaid,
-            activeColor: Colors.green,
-            side: const BorderSide(color: kNavy, width: 2),
-            visualDensity: VisualDensity.compact,
-            onChanged: (v) => setState(() {
-              _isPaid = v ?? false;
-              if (_isPaid) _receivedEdited = false;
-            }),
-          ),
-          const Text('Paid',
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy)),
-          const SizedBox(width: 24),
-          Checkbox(
-            value: !_isPaid,
-            activeColor: Colors.red,
-            side: const BorderSide(color: kNavy, width: 2),
-            visualDensity: VisualDensity.compact,
-            onChanged: (v) => setState(() => _isPaid = !(v ?? false)),
-          ),
-          const Text('Not Paid',
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy)),
-        ]),
-        if (_isPaid) ...[
-          const SizedBox(height: 10),
-          TextFormField(
-            controller: _receivedController,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(
-              labelText: 'Amount Received',
-              prefixIcon: Icon(Icons.payments_outlined, color: accentColor),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-            ),
-            onChanged: (_) => setState(() => _receivedEdited = true),
-          ),
-        ],
-        const SizedBox(height: 10),
-        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text('Received',
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.grey.shade700)),
-          Text(_amountReceived.toStringAsFixed(2),
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.green)),
-        ]),
-        const SizedBox(height: 4),
-        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text('Balance',
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.grey.shade700)),
-          Text(_balance.toStringAsFixed(2),
-              style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: _balance > 0.01 ? Colors.red : Colors.green)),
-        ]),
-      ],
-    );
+    return Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+      Text(label, style: const TextStyle(fontSize: 12.5, color: kTextSub, fontWeight: FontWeight.w500)),
+      const SizedBox(width: 14),
+      ConstrainedBox(constraints: const BoxConstraints(maxWidth: 200, minWidth: 160), child: field),
+    ]);
   }
 
-  Widget _sectionLabel(String text) {
-    return Text(
-      text,
-      style: TextStyle(
-        fontSize: 11,
-        fontWeight: FontWeight.w700,
-        color: Colors.grey.shade500,
-        letterSpacing: 1.4,
-      ),
-    );
+  static const EdgeInsets _metaPad = EdgeInsets.symmetric(horizontal: 10, vertical: 8);
+
+  Widget _invoiceNoField() => TextFormField(
+    controller: _invoiceNoController,
+    textAlign: TextAlign.right,
+    style: const TextStyle(color: kTextDark, fontSize: 13),
+    decoration: _fieldDecoration(
+      hint: _invoiceNoAutoGenerating ? 'Generating…' : 'Invoice no.',
+      padding: _metaPad,
+    ),
+  );
+
+  Widget _dateField() => InputDecorator(
+    decoration: _fieldDecoration(padding: _metaPad),
+    child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+      Text(_fmtDate(_invoiceDate), style: const TextStyle(fontSize: 13, color: kTextDark)),
+      const SizedBox(width: 6),
+      const Icon(Icons.calendar_today_rounded, size: 14, color: kBlue),
+    ]),
+  );
+
+  Widget _stateDropdown() => DropdownButtonFormField<String>(
+    initialValue: _stateOfSupply,
+    isExpanded: true,
+    dropdownColor: Colors.white,
+    style: const TextStyle(fontSize: 12.5, color: kTextDark),
+    decoration: _fieldDecoration(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
+    items: _indianStates
+        .map((s) => DropdownMenuItem(
+        value: s,
+        child: Text(s,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12.5, color: kTextDark))))
+        .toList(),
+    onChanged: (v) => setState(() => _stateOfSupply = v ?? _stateOfSupply),
+  );
+
+  Widget _branchDropdown() => DropdownButtonFormField<String>(
+    initialValue: _selectedBranch,
+    isExpanded: true,
+    dropdownColor: Colors.white,
+    style: const TextStyle(fontSize: 12.5, color: kTextDark),
+    decoration: _fieldDecoration(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
+    items: const [kBranch1, kBranch2]
+        .map((b) => DropdownMenuItem(
+        value: b,
+        child: Text(branchDisplayName(b),
+            style: const TextStyle(fontSize: 12.5, color: kTextDark))))
+        .toList(),
+    onChanged: (v) => setState(() => _selectedBranch = v ?? _selectedBranch),
+  );
+
+  // ═══════════════════════════════════════════════════════════════════
+  // ITEM TABLE
+  // ═══════════════════════════════════════════════════════════════════
+  static const double cIcon = 34;
+  static const double cItem = 230;
+  static const double cSerial = 100;
+  static const double cDesc = 130;
+  static const double cQty = 64;
+  static const double cUnit = 86;
+  static const double cPrice = 120;
+  static const double cDiscPct = 60;
+  static const double cDiscAmt = 86;
+  static const double cTaxPct = 92;
+  static const double cTaxAmt = 84;
+  static const double cAmount = 104;
+  static const double cDelete = 34;
+
+  // Item column grows when the screen is wider than the table.
+  double _itemColW = cItem;
+
+  double get _tableWidth =>
+      cIcon + cItem + cSerial + cDesc + cQty + cUnit + cPrice + cDiscPct +
+          cDiscAmt + cTaxPct + cTaxAmt + cAmount + cDelete + 20;
+
+  Widget _buildItemTable() {
+    return LayoutBuilder(builder: (context, constraints) {
+      if (constraints.maxWidth < 760) return _buildItemCardsList();
+      final width = constraints.maxWidth > _tableWidth ? constraints.maxWidth : _tableWidth;
+      _itemColW = cItem + (width - _tableWidth);
+      return Container(
+        decoration: BoxDecoration(
+          border: Border.all(color: kBorder),
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: width,
+            child: Column(children: [
+              _tableHeader(),
+              for (var i = 0; i < _rows.length; i++) _tableRow(i),
+            ]),
+          ),
+        ),
+      );
+    });
   }
 
-  Widget _card({required List<Widget> children}) {
+  Widget _th(double w, String text, {TextAlign align = TextAlign.left}) => SizedBox(
+    width: w,
+    child: Text(text,
+        textAlign: align,
+        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: kTextSub, letterSpacing: 0.2)),
+  );
+
+  Widget _subTh(String text, {TextAlign align = TextAlign.left}) => Text(text,
+      textAlign: align, style: const TextStyle(fontSize: 10, color: kTextMute));
+
+  Widget _tableHeader() {
     return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(color: Colors.black.withOpacity(0.04), blurRadius: 8, offset: const Offset(0, 2)),
-        ],
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
-    );
-  }
-
-  Widget _field({
-    required TextEditingController controller,
-    required String label,
-    required String hint,
-    required IconData icon,
-    required Color accentColor,
-    TextInputType keyboardType = TextInputType.text,
-    TextCapitalization capitalization = TextCapitalization.none,
-    String? Function(String?)? validator,
-    void Function(String)? onChanged,
-    bool readOnly = false,
-    Widget? suffixIcon,
-    int maxLines = 1,
-  }) {
-    return TextFormField(
-      controller: controller,
-      maxLines: maxLines,
-      keyboardType: maxLines > 1 ? TextInputType.multiline : keyboardType,
-      textCapitalization: capitalization,
-      readOnly: readOnly,
-      onChanged: (v) {
-        setState(() {});
-        onChanged?.call(v);
-      },
-      style: TextStyle(
-        fontSize: 15,
-        fontWeight: FontWeight.w500,
-        color: readOnly ? Colors.grey.shade600 : kNavy,
-      ),
-      decoration: InputDecoration(
-        labelText: label,
-        hintText: hint,
-        labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 14),
-        hintStyle: TextStyle(color: Colors.grey.shade300, fontSize: 14),
-        prefixIcon: Icon(icon, size: 20, color: Colors.grey.shade400),
-        suffixIcon: suffixIcon,
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: accentColor, width: 1.5)),
-        errorBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: kCoral)),
-        focusedErrorBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: kCoral, width: 1.5)),
-        filled: true,
-        fillColor: readOnly ? Colors.grey.shade100 : Colors.grey.shade50,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-      ),
-      validator: validator,
-    );
-  }
-
-  Widget _customerAutocomplete(Color accentColor) {
-    return Autocomplete<CustomerDetails>(
-      initialValue: TextEditingValue(text: _customerName),
-      displayStringForOption: (c) => c.name,
-      optionsBuilder: (value) {
-        if (value.text.trim().isEmpty) return const Iterable<CustomerDetails>.empty();
-        final q = value.text.toLowerCase();
-        return _customerSuggestions.where(
-              (c) => c.name.toLowerCase().contains(q) || (c.phone ?? '').contains(q),
-        );
-      },
-      onSelected: (selection) {
-        setState(() {
-          _customerName = selection.name;
-          _phoneController.text = selection.phone ?? '';
-          _emailController.text = selection.email ?? '';
-          _gstinController.text = selection.gstin ?? '';
-          _billingAddressController.text = selection.billingAddress ?? '';
-          _shippingAddressController.text = selection.shippingAddress ?? '';
-          _stateOfSupply = selection.placeOfSupply;
-        });
-      },
-      optionsViewBuilder: (context, onSelected, options) {
-        return Align(
-          alignment: Alignment.topLeft,
-          child: Material(
-            elevation: 4,
-            borderRadius: BorderRadius.circular(12),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 220, maxWidth: 340),
-              child: ListView.builder(
-                padding: EdgeInsets.zero,
-                shrinkWrap: true,
-                itemCount: options.length,
-                itemBuilder: (context, index) {
-                  final option = options.elementAt(index);
-                  return ListTile(
-                    dense: true,
-                    leading: const Icon(Icons.person_outline_rounded, size: 18),
-                    title: Text(option.name, style: const TextStyle(fontSize: 14)),
-                    subtitle: (option.phone == null && option.gstin == null)
-                        ? null
-                        : Text(
-                      [
-                        if (option.phone != null) option.phone!,
-                        if (option.gstin != null) option.gstin!,
-                      ].join('  •  '),
-                      style: const TextStyle(fontSize: 11),
-                    ),
-                    onTap: () => onSelected(option),
-                  );
-                },
+      color: kHeaderBg,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      child: Row(children: [
+        const SizedBox(width: cIcon, child: Icon(Icons.qr_code_scanner_rounded, size: 16, color: kGreen)),
+        _th(_itemColW, 'ITEM'),
+        _th(cSerial, 'SERIAL NO.'),
+        _th(cDesc, 'DESCRIPTION'),
+        _th(cQty, 'QTY'),
+        _th(cUnit, 'UNIT'),
+        SizedBox(
+          width: cPrice,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('PRICE/UNIT',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: kTextSub)),
+            SizedBox(
+              height: 20,
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<bool>(
+                  value: _priceWithTax,
+                  isDense: true,
+                  dropdownColor: Colors.white,
+                  iconSize: 16,
+                  style: const TextStyle(fontSize: 10.5, color: kTextSub),
+                  items: const [
+                    DropdownMenuItem(value: false, child: Text('Without Tax')),
+                    DropdownMenuItem(value: true, child: Text('With Tax')),
+                  ],
+                  onChanged: (v) => _setPriceWithTax(v ?? false),
+                ),
               ),
             ),
-          ),
-        );
-      },
-      fieldViewBuilder: (context, controller, focusNode, onSubmit) {
-        return TextFormField(
-          controller: controller,
-          focusNode: focusNode,
-          textCapitalization: TextCapitalization.words,
-          onChanged: (v) => setState(() => _customerName = v),
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: kNavy),
-          decoration: InputDecoration(
-            labelText: 'Search by Name/Phone *',
-            hintText: 'e.g. Ravi Kumar',
-            labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 14),
-            hintStyle: TextStyle(color: Colors.grey.shade300, fontSize: 14),
-            prefixIcon: Icon(Icons.search_rounded, size: 20, color: Colors.grey.shade400),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-            focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: accentColor, width: 1.5)),
-            errorBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: kCoral)),
-            filled: true,
-            fillColor: Colors.grey.shade50,
-            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-          ),
-          validator: (v) => (v == null || v.trim().isEmpty) ? 'Required' : null,
-        );
-      },
-    );
-  }
-
-  Widget _stateDropdown(Color accentColor) {
-    return DropdownButtonFormField<String>(
-      value: _stateOfSupply,
-      isExpanded: true,
-      dropdownColor: Colors.white,
-      icon: Icon(Icons.keyboard_arrow_down_rounded, color: Colors.grey.shade400),
-      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: kNavy),
-      decoration: InputDecoration(
-        labelText: 'State of Supply',
-        labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 14),
-        prefixIcon: Icon(Icons.map_outlined, size: 20, color: Colors.grey.shade400),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: accentColor, width: 1.5)),
-        filled: true,
-        fillColor: Colors.grey.shade50,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-      ),
-      items: _indianStates.map((s) => DropdownMenuItem(value: s, child: Text(s))).toList(),
-      onChanged: (v) => setState(() => _stateOfSupply = v ?? _stateOfSupply),
-    );
-  }
-
-  // ── One item row card: item name + serial/HSN + qty/unit/price/disc/tax ─
-  Widget _itemRowCard(_ItemRow row, int index, Color accentColor) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Container(
-            width: 22, height: 22,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(color: kNavy.withOpacity(0.06), borderRadius: BorderRadius.circular(6)),
-            child: Text('$index', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: kNavy)),
-          ),
-          const SizedBox(width: 8),
-          const Text('ITEM', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: Colors.grey, letterSpacing: 1)),
-          const Spacer(),
-          IconButton(
-            icon: const Icon(Icons.delete_outline_rounded, size: 20, color: kCoral),
-            onPressed: () => _removeRow(row),
-            visualDensity: VisualDensity.compact,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(),
-          ),
-        ]),
-        const SizedBox(height: 8),
-        _itemAutocomplete(row, accentColor),
-        const SizedBox(height: 10),
-        Row(children: [
-          Expanded(flex: 3, child: _smallField(controller: row.serialController, label: 'Serial/HSN No.', accentColor: accentColor)),
-          const SizedBox(width: 8),
-          Expanded(flex: 2, child: _unitDropdown(row, accentColor)),
-        ]),
-        const SizedBox(height: 10),
-        Row(children: [
-          Expanded(
-            child: _smallField(
-              controller: row.qtyController,
-              label: 'Qty',
-              keyboardType: TextInputType.number,
-              accentColor: accentColor,
-              onChanged: (_) => setState(() {}),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: _smallField(
-              controller: row.priceController,
-              label: 'Price/Unit',
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              accentColor: accentColor,
-              onChanged: (_) => setState(() {}),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: _smallField(
-              controller: row.discController,
-              label: 'Disc %',
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              accentColor: accentColor,
-              onChanged: (_) => setState(() {}),
-            ),
-          ),
-        ]),
-        const SizedBox(height: 10),
-        _taxDropdown(row, accentColor),
-        const SizedBox(height: 10),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(10)),
-          child: Row(children: [
-            const Text('Amount', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.grey)),
-            const Spacer(),
-            Text('₹${row.amount.toStringAsFixed(2)}',
-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kNavy)),
           ]),
+        ),
+        SizedBox(
+          width: cDiscPct + cDiscAmt,
+          child: Column(children: [
+            const Text('DISCOUNT', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: kTextSub)),
+            const SizedBox(height: 3),
+            Row(children: [
+              SizedBox(width: cDiscPct, child: _subTh('%', align: TextAlign.center)),
+              SizedBox(width: cDiscAmt, child: _subTh('AMOUNT', align: TextAlign.center)),
+            ]),
+          ]),
+        ),
+        SizedBox(
+          width: cTaxPct + cTaxAmt,
+          child: Column(children: [
+            const Text('TAX', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: kTextSub)),
+            const SizedBox(height: 3),
+            Row(children: [
+              SizedBox(width: cTaxPct, child: _subTh('%', align: TextAlign.center)),
+              SizedBox(width: cTaxAmt, child: _subTh('AMOUNT', align: TextAlign.center)),
+            ]),
+          ]),
+        ),
+        _th(cAmount, 'AMOUNT', align: TextAlign.right),
+        SizedBox(
+          width: cDelete,
+          child: IconButton(
+            tooltip: 'Add row',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+            icon: const Icon(Icons.add_circle_outline_rounded, size: 18, color: kBlue),
+            onPressed: _addRow,
+          ),
         ),
       ]),
     );
   }
 
-  Widget _itemAutocomplete(_ItemRow row, Color accentColor) {
-    return Autocomplete<SellableNewProduct>(
-      initialValue: TextEditingValue(text: row.itemController.text),
-      displayStringForOption: (p) => p.product.productName,
+  BoxDecoration get _cellBorder => const BoxDecoration(
+    border: Border(left: BorderSide(color: kBorder)),
+  );
+
+  Widget _cell(double w, Widget child, {bool first = false}) => Container(
+    width: w,
+    height: 46,
+    alignment: Alignment.centerLeft,
+    padding: const EdgeInsets.symmetric(horizontal: 6),
+    decoration: first ? null : _cellBorder,
+    child: child,
+  );
+
+  Widget _tableRow(int index) {
+    final row = _rows[index];
+    final overStock = row.newProductId != null && row.qty > row.maxQty;
+    return Container(
+      decoration: const BoxDecoration(border: Border(top: BorderSide(color: kBorder))),
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: Row(children: [
+        _cell(cIcon, Text('${index + 1}', style: const TextStyle(fontSize: 12, color: kTextMute)), first: true),
+        _cell(_itemColW, _itemSearchField(row)),
+        _cell(cSerial, Row(children: [
+          const Icon(Icons.format_list_bulleted_rounded, size: 14, color: kTextMute),
+          const SizedBox(width: 4),
+          Expanded(child: _cellField(row.serialController)),
+        ])),
+        _cell(cDesc, _cellField(row.descController)),
+        _cell(cQty, _cellField(row.qtyController,
+            numeric: true,
+            color: overStock ? kRed : kTextDark,
+            onChanged: (_) => setState(() => _syncDiscAmt(row)))),
+        _cell(cUnit, _unitDropdown(row)),
+        _cell(cPrice, _cellField(row.priceController,
+            numeric: true, hint: '0', onChanged: (_) => setState(() => _syncDiscAmt(row)))),
+        _cell(cDiscPct, _cellField(row.discController,
+            numeric: true, hint: '0', align: TextAlign.center,
+            onChanged: (_) => setState(() => _syncDiscAmt(row)))),
+        _cell(cDiscAmt, _cellField(row.discAmtController,
+            numeric: true, hint: '0', align: TextAlign.right,
+            onChanged: (v) => _onDiscAmountTyped(row, v))),
+        _cell(cTaxPct, _taxDropdown(row)),
+        _cell(cTaxAmt, Align(
+          alignment: Alignment.centerRight,
+          child: Text(row.taxAmount == 0 ? '' : row.taxAmount.toStringAsFixed(2),
+              style: const TextStyle(fontSize: 12.5, color: kTextSub)),
+        )),
+        _cell(cAmount, Align(
+          alignment: Alignment.centerRight,
+          child: Text(row.amount == 0 ? '' : row.amount.toStringAsFixed(2),
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: kTextDark)),
+        )),
+        _cell(cDelete, IconButton(
+          tooltip: 'Remove row',
+          icon: const Icon(Icons.delete_outline_rounded, size: 17, color: kTextMute),
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+          onPressed: () => _removeRow(row),
+        )),
+      ]),
+    );
+  }
+
+  void _onDiscAmountTyped(_ItemRow row, String v) {
+    final amt = double.tryParse(v.trim()) ?? 0;
+    final g = row.gross;
+    setState(() {
+      row.discController.text = (g <= 0 || amt <= 0) ? '' : _num(amt / g * 100);
+    });
+  }
+
+  Widget _cellField(TextEditingController controller,
+      {String hint = '',
+        bool numeric = false,
+        TextAlign align = TextAlign.left,
+        Color color = kTextDark,
+        ValueChanged<String>? onChanged}) {
+    return TextFormField(
+      controller: controller,
+      textAlign: align,
+      keyboardType: numeric ? const TextInputType.numberWithOptions(decimal: true) : TextInputType.text,
+      onChanged: onChanged ?? (_) => _recalc(),
+      style: TextStyle(fontSize: 12.5, color: color),
+      decoration: InputDecoration(
+        hintText: hint,
+        hintStyle: const TextStyle(color: kTextMute, fontSize: 12.5),
+        isDense: true,
+        border: InputBorder.none,
+        contentPadding: const EdgeInsets.symmetric(vertical: 6),
+      ),
+    );
+  }
+
+  Widget _unitDropdown(_ItemRow row) => DropdownButtonHideUnderline(
+    child: DropdownButton<String>(
+      value: row.unit,
+      isDense: true,
+      isExpanded: true,
+      dropdownColor: Colors.white,
+      style: const TextStyle(fontSize: 12.5, color: kTextDark),
+      items: _units
+          .map((u) => DropdownMenuItem(value: u, child: Text(u, style: const TextStyle(color: kTextDark))))
+          .toList(),
+      onChanged: (v) => setState(() => row.unit = v ?? 'NONE'),
+    ),
+  );
+
+  Widget _taxDropdown(_ItemRow row) => DropdownButtonHideUnderline(
+    child: DropdownButton<double>(
+      value: row.taxPercent,
+      isDense: true,
+      isExpanded: true,
+      dropdownColor: Colors.white,
+      style: const TextStyle(fontSize: 12.5, color: kTextDark),
+      items: _taxRates
+          .map((t) => DropdownMenuItem(
+          value: t,
+          child: Text(t == 0 ? 'Select' : 'GST@${t.toStringAsFixed(0)}%',
+              style: TextStyle(color: t == 0 ? kTextMute : kTextDark))))
+          .toList(),
+      onChanged: (v) => setState(() {
+        row.taxPercent = v ?? 0;
+        _syncDiscAmt(row);
+      }),
+    ),
+  );
+
+  // ── Item search: New Products with stock (same list as before) ──────
+  Widget _itemSearchField(_ItemRow row, {bool boxed = false}) {
+    return RawAutocomplete<SellableNewProduct>(
+      textEditingController: row.itemController,
+      focusNode: row.itemFocus,
+      displayStringForOption: (s) => s.product.productName,
       optionsBuilder: (value) {
-        // Only New Products that still have stock. Products already
-        // picked on another row of this invoice are hidden too.
+        final q = value.text.trim().toLowerCase();
+        // A product already picked in another row isn't offered twice.
         final usedElsewhere = _rows
             .where((r) => !identical(r, row) && r.newProductId != null)
             .map((r) => r.newProductId)
             .toSet();
-        final q = value.text.trim().toLowerCase();
-        return _productSuggestions.where((p) =>
-        !usedElsewhere.contains(p.product.productId) &&
-            (q.isEmpty || p.product.productName.toLowerCase().contains(q)));
+        final list = _productSuggestions
+            .where((p) => !usedElsewhere.contains(p.product.productId));
+        if (q.isEmpty) return list.take(25);
+        return list.where((p) =>
+        p.product.productName.toLowerCase().contains(q) ||
+            p.product.productCode.toLowerCase().contains(q)).take(25);
       },
       onSelected: (sel) {
         final p = sel.product;
         setState(() {
           row.newProductId = p.productId;
+          row.linkedName = p.productName;
           row.maxQty = sel.remaining;
-          row.itemController.text = p.productName;
-          row.qtyController.text = '1';
-          row.priceController.text = p.salePrice.toStringAsFixed(2);
-          // Tax dropdown only knows 0/5/12/18/28 – anything else -> no tax.
-          row.taxPercent = _taxRates.contains(p.gstRate) ? p.gstRate : 0;
-          final u = p.unit.toUpperCase();
-          if (_units.contains(u)) row.unit = u;
+          // Sale price with the row's tax mode.
+          final gst = _taxRates.contains(p.gstRate) ? p.gstRate : 0.0;
+          row.taxPercent = gst;
+          final price = _priceWithTax ? p.salePriceWithGst : p.salePrice;
+          row.priceController.text = price == 0 ? '' : _num(price);
+          if (p.saleDiscount > 0 && p.saleDiscountIsPercent) {
+            row.discController.text = _num(p.saleDiscount);
+          }
+          final u = _npUnitToSale[p.unit];
+          if (u != null) row.unit = u;
+          if (p.itemHsn.isNotEmpty && row.serialController.text.trim().isEmpty) {
+            row.serialController.text = p.itemHsn;
+          }
+          if (row.qtyController.text.trim().isEmpty) row.qtyController.text = '1';
+          _syncDiscAmt(row);
         });
+      },
+      fieldViewBuilder: (context, controller, focusNode, onSubmit) {
+        return TextFormField(
+          controller: controller,
+          focusNode: focusNode,
+          style: const TextStyle(fontSize: 12.5, color: kTextDark),
+          onChanged: (v) {
+            setState(() {
+              if (row.newProductId != null && v.trim() != (row.linkedName ?? '').trim()) {
+                row.newProductId = null;
+                row.linkedName = null;
+                row.maxQty = 0;
+              }
+            });
+          },
+          decoration: InputDecoration(
+            hintText: 'Search item',
+            hintStyle: const TextStyle(color: kTextMute, fontSize: 12.5),
+            isDense: true,
+            border: InputBorder.none,
+            contentPadding: EdgeInsets.symmetric(vertical: boxed ? 9 : 6),
+            suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
+            suffixIcon: row.newProductId != null
+                ? Padding(
+              padding: const EdgeInsets.only(left: 4),
+              child: Text('Stock ${row.maxQty}',
+                  style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: row.qty > row.maxQty ? kRed : kGreen)),
+            )
+                : null,
+          ),
+        );
       },
       optionsViewBuilder: (context, onSelected, options) {
         return Align(
           alignment: Alignment.topLeft,
           child: Material(
             elevation: 4,
-            borderRadius: BorderRadius.circular(12),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 240, maxWidth: 340),
-              child: ListView.builder(
-                padding: EdgeInsets.zero,
-                shrinkWrap: true,
-                itemCount: options.length,
-                itemBuilder: (context, index) {
-                  final o = options.elementAt(index);
-                  return ListTile(
-                    dense: true,
-                    leading: const Icon(Icons.inventory_2_outlined, size: 18),
-                    title: Text(o.product.productName, style: const TextStyle(fontSize: 14)),
-                    subtitle: Text('Qty: ${o.remaining}', style: const TextStyle(fontSize: 11)),
-                    trailing: Text('₹${o.product.salePrice.toStringAsFixed(0)}', style: const TextStyle(fontSize: 12)),
-                    onTap: () => onSelected(o),
-                  );
-                },
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(6),
+            child: Container(
+              width: 330,
+              constraints: const BoxConstraints(maxHeight: 280),
+              decoration: BoxDecoration(
+                border: Border.all(color: kBorder),
+                borderRadius: BorderRadius.circular(6),
               ),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Container(
+                  color: kHeaderBg,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  child: const Row(children: [
+                    Expanded(child: Text('ITEM', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: kTextMute))),
+                    SizedBox(width: 70, child: Text('SALE PRICE', textAlign: TextAlign.right, style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: kTextMute))),
+                    SizedBox(width: 60, child: Text('STOCK', textAlign: TextAlign.right, style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: kTextMute))),
+                  ]),
+                ),
+                Flexible(
+                  child: ListView.builder(
+                    padding: EdgeInsets.zero,
+                    shrinkWrap: true,
+                    itemCount: options.length,
+                    itemBuilder: (context, i) {
+                      final o = options.elementAt(i);
+                      return InkWell(
+                        onTap: () => onSelected(o),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          child: Row(children: [
+                            Expanded(
+                              child: Text(o.product.productName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12.5, color: kTextDark, fontWeight: FontWeight.w600)),
+                            ),
+                            SizedBox(
+                              width: 70,
+                              child: Text('₹${o.product.salePrice.toStringAsFixed(0)}',
+                                  textAlign: TextAlign.right,
+                                  style: const TextStyle(fontSize: 12, color: kTextSub)),
+                            ),
+                            SizedBox(
+                              width: 60,
+                              child: Text('${o.remaining}',
+                                  textAlign: TextAlign.right,
+                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kGreen)),
+                            ),
+                          ]),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ]),
             ),
           ),
         );
       },
-      fieldViewBuilder: (context, controller, focusNode, onSubmit) {
-        // Keep Autocomplete's internal controller in sync with the row's.
-        if (controller.text != row.itemController.text) {
-          controller.text = row.itemController.text;
-        }
-        return TextFormField(
-          controller: controller,
-          focusNode: focusNode,
-          textCapitalization: TextCapitalization.words,
-          onChanged: (v) => setState(() {
-            row.itemController.text = v;
-            // Name edited by hand -> no longer the picked New Product.
-            if (row.newProductId != null) {
-              final match = _productSuggestions.any((p) =>
-              p.product.productId == row.newProductId &&
-                  p.product.productName == v);
-              if (!match) {
-                row.newProductId = null;
-                row.maxQty = 0;
-              }
-            }
-          }),
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kNavy),
-          decoration: InputDecoration(
-            labelText: 'Item',
-            hintText: 'Search or type item name',
-            labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 13),
-            hintStyle: TextStyle(color: Colors.grey.shade300, fontSize: 13),
-            prefixIcon: Icon(Icons.inventory_2_outlined, size: 18, color: Colors.grey.shade400),
-            isDense: true,
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-            focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: accentColor, width: 1.5)),
-            filled: true,
-            fillColor: Colors.grey.shade50,
-            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-          ),
-        );
-      },
     );
   }
 
-  Widget _smallField({
-    required TextEditingController controller,
-    required String label,
-    required Color accentColor,
-    TextInputType keyboardType = TextInputType.text,
-    void Function(String)? onChanged,
-  }) {
-    return TextFormField(
-      controller: controller,
-      keyboardType: keyboardType,
-      onChanged: onChanged,
-      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy),
-      decoration: InputDecoration(
-        labelText: label,
-        isDense: true,
-        labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 11),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: accentColor, width: 1.5)),
-        filled: true,
-        fillColor: Colors.grey.shade50,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-      ),
-    );
-  }
-
-  Widget _unitDropdown(_ItemRow row, Color accentColor) {
-    return DropdownButtonFormField<String>(
-      value: row.unit,
-      isExpanded: true,
-      dropdownColor: Colors.white,
-      icon: Icon(Icons.keyboard_arrow_down_rounded, size: 18, color: Colors.grey.shade400),
-      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy),
-      decoration: InputDecoration(
-        labelText: 'Unit',
-        isDense: true,
-        labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 11),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: accentColor, width: 1.5)),
-        filled: true,
-        fillColor: Colors.grey.shade50,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-      ),
-      items: _units.map((u) => DropdownMenuItem(value: u, child: Text(u, style: const TextStyle(fontSize: 12)))).toList(),
-      onChanged: (v) => setState(() => row.unit = v ?? row.unit),
-    );
-  }
-
-  Widget _taxDropdown(_ItemRow row, Color accentColor) {
-    return DropdownButtonFormField<double>(
-      value: _taxRates.contains(row.taxPercent) ? row.taxPercent : 0,
-      isExpanded: true,
-      dropdownColor: Colors.white,
-      icon: Icon(Icons.keyboard_arrow_down_rounded, size: 18, color: Colors.grey.shade400),
-      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy),
-      decoration: InputDecoration(
-        labelText: 'Tax',
-        isDense: true,
-        labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 11),
-        prefixIcon: Icon(Icons.percent_rounded, size: 16, color: Colors.grey.shade400),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: Colors.grey.shade200)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: accentColor, width: 1.5)),
-        filled: true,
-        fillColor: Colors.grey.shade50,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-      ),
-      items: _taxRates
-          .map((t) => DropdownMenuItem(value: t, child: Text(t == 0 ? 'Without Tax' : 'GST ${t.toStringAsFixed(0)}%', style: const TextStyle(fontSize: 12))))
-          .toList(),
-      onChanged: (v) => setState(() => row.taxPercent = v ?? 0),
-    );
-  }
-
-  Widget _itemsTotalsBar() {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
-      child: Row(children: [
-        const Text('TOTAL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.grey, letterSpacing: 1)),
+  // ── Phone layout: one card per item ─────────────────────────────────
+  Widget _buildItemCardsList() {
+    return Column(children: [
+      Row(children: [
+        const Text('Items', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: kTextDark)),
         const Spacer(),
-        Text('Qty: ${_itemsTotalQty.toStringAsFixed(0)}', style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
-        const SizedBox(width: 16),
-        Text('₹${(_subtotal + _taxTotal).toStringAsFixed(2)}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kNavy)),
-      ]),
-    );
-  }
-
-  Widget _termsTitleDropdown(Color accentColor) {
-    return DropdownButtonFormField<String>(
-      value: _termsTitle,
-      isExpanded: true,
-      dropdownColor: Colors.white,
-      icon: Icon(Icons.keyboard_arrow_down_rounded, color: Colors.grey.shade400),
-      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: kNavy),
-      decoration: InputDecoration(
-        labelText: 'Title',
-        labelStyle: TextStyle(color: Colors.grey.shade500, fontSize: 14),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: Colors.grey.shade200)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: accentColor, width: 1.5)),
-        filled: true,
-        fillColor: Colors.grey.shade50,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      ),
-      items: _termsTitles.map((t) => DropdownMenuItem(value: t, child: Text(t))).toList(),
-      onChanged: (v) => setState(() => _termsTitle = v ?? _termsTitle),
-    );
-  }
-
-  Widget _attachmentButtons(Color accentColor) {
-    Widget btn(IconData icon, String label, VoidCallback onTap, {bool active = false}) {
-      return Expanded(
-        child: OutlinedButton.icon(
-          onPressed: onTap,
-          icon: Icon(icon, size: 16, color: active ? accentColor : Colors.grey.shade400),
-          label: Text(label, style: TextStyle(fontSize: 11, color: active ? accentColor : Colors.grey.shade400)),
-          style: OutlinedButton.styleFrom(
-            side: BorderSide(color: active ? accentColor : Colors.grey.shade300),
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        const Text('Price', style: TextStyle(fontSize: 11.5, color: kTextSub)),
+        const SizedBox(width: 6),
+        DropdownButtonHideUnderline(
+          child: DropdownButton<bool>(
+            value: _priceWithTax,
+            isDense: true,
+            dropdownColor: Colors.white,
+            style: const TextStyle(fontSize: 12, color: kTextDark),
+            items: const [
+              DropdownMenuItem(value: false, child: Text('Without Tax')),
+              DropdownMenuItem(value: true, child: Text('With Tax')),
+            ],
+            onChanged: (v) => _setPriceWithTax(v ?? false),
           ),
         ),
-      );
-    }
-
-    return Row(children: [
-      btn(Icons.description_outlined, 'DESCRIPTION', () => setState(() => _showDescriptionField = !_showDescriptionField), active: _showDescriptionField),
-      const SizedBox(width: 8),
-      btn(Icons.image_outlined, 'IMAGE', () => _showSnack('Attachments coming soon')),
-      const SizedBox(width: 8),
-      btn(Icons.insert_drive_file_outlined, 'DOCUMENT', () => _showSnack('Attachments coming soon')),
+      ]),
+      const SizedBox(height: 8),
+      for (var i = 0; i < _rows.length; i++) _itemCard(i),
     ]);
   }
 
-  Widget _totalPreview() {
+  Widget _itemCard(int index) {
+    final row = _rows[index];
+    Widget box(String label, Widget child) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(fontSize: 11, color: kTextMute)),
+        const SizedBox(height: 3),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+          decoration: BoxDecoration(color: kHeaderBg, borderRadius: BorderRadius.circular(6)),
+          child: child,
+        ),
+      ],
+    );
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      decoration: BoxDecoration(color: kNavy, borderRadius: BorderRadius.circular(14)),
-      child: Row(children: [
-        const Icon(Icons.calculate_rounded, color: kTeal, size: 22),
-        const SizedBox(width: 12),
-        const Text('Total', style: TextStyle(color: Colors.white70, fontSize: 14)),
-        const Spacer(),
-        Text('₹${_grandTotal.toStringAsFixed(2)}',
-            style: const TextStyle(color: kTeal, fontWeight: FontWeight.w800, fontSize: 20)),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: Border.all(color: kBorder),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Container(
+            width: 22,
+            height: 22,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(color: kHeaderBg, borderRadius: BorderRadius.circular(6)),
+            child: Text('${index + 1}',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kTextSub)),
+          ),
+          const SizedBox(width: 8),
+          Expanded(child: box('Item', _itemSearchField(row, boxed: true))),
+          IconButton(
+            icon: const Icon(Icons.delete_outline_rounded, size: 18, color: kTextMute),
+            onPressed: () => _removeRow(row),
+          ),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(child: box('Serial no.', _cellField(row.serialController))),
+          const SizedBox(width: 10),
+          Expanded(child: box('Description', _cellField(row.descController))),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+              child: box('Qty', _cellField(row.qtyController,
+                  numeric: true,
+                  color: row.newProductId != null && row.qty > row.maxQty ? kRed : kTextDark,
+                  onChanged: (_) => setState(() => _syncDiscAmt(row))))),
+          const SizedBox(width: 10),
+          Expanded(child: box('Unit', _unitDropdown(row))),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+              child: box(_priceWithTax ? 'Price/unit (with tax)' : 'Price/unit',
+                  _cellField(row.priceController,
+                      numeric: true, hint: '0', onChanged: (_) => setState(() => _syncDiscAmt(row))))),
+          const SizedBox(width: 10),
+          Expanded(
+              child: box('Discount %', _cellField(row.discController,
+                  numeric: true, hint: '0', onChanged: (_) => setState(() => _syncDiscAmt(row))))),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(child: box('Tax', _taxDropdown(row))),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('Discount / Tax amt', style: TextStyle(fontSize: 11, color: kTextMute)),
+              const SizedBox(height: 6),
+              Text('₹${row.discAmount.toStringAsFixed(2)}  ·  ₹${row.taxAmount.toStringAsFixed(2)}',
+                  style: const TextStyle(fontSize: 12.5, color: kTextSub)),
+            ]),
+          ),
+        ]),
+        const SizedBox(height: 10),
+        const Divider(height: 1, color: kBorder),
+        const SizedBox(height: 8),
+        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+          const Text('Amount', style: TextStyle(fontSize: 13, color: kTextSub)),
+          Text('₹${row.amount.toStringAsFixed(2)}',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kTextDark)),
+        ]),
       ]),
     );
   }
 
-  Widget _bottomBar(Color accentColor) {
-    return SafeArea(
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.06), blurRadius: 10, offset: const Offset(0, -2))],
-        ),
-        child: Row(children: [
-          Expanded(
-            child: OutlinedButton.icon(
-              onPressed: _isSaving ? null : _printInvoice,
-              icon: const Icon(Icons.print_outlined, size: 18),
-              label: const Text('Print'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: kNavy,
-                side: BorderSide(color: Colors.grey.shade300),
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              ),
-            ),
+  // ── ADD ROW ...... TOTAL line ───────────────────────────────────────
+  Widget _buildAddRowAndTotal() {
+    final addRowBtn = OutlinedButton(
+      onPressed: _addRow,
+      style: OutlinedButton.styleFrom(
+        foregroundColor: kBlue,
+        side: const BorderSide(color: kBlue),
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+      ),
+      child: const Text('ADD ROW', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+    );
+    const bold = TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: kTextDark);
+
+    return LayoutBuilder(builder: (context, constraints) {
+      if (constraints.maxWidth < 760) {
+        return Container(
+          decoration: BoxDecoration(border: Border.all(color: kBorder), borderRadius: BorderRadius.circular(8)),
+          padding: const EdgeInsets.all(12),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Align(alignment: Alignment.centerLeft, child: addRowBtn),
+            const SizedBox(height: 10),
+            _sumLine('Total qty', _num(_totalQty)),
+            _sumLine('Total discount', '₹${_totalDisc.toStringAsFixed(2)}'),
+            _sumLine('Total tax', '₹${_totalTax.toStringAsFixed(2)}'),
+            _sumLine('Total amount', '₹${_itemsAmount.toStringAsFixed(2)}', strong: true),
+          ]),
+        );
+      }
+      final width = constraints.maxWidth > _tableWidth ? constraints.maxWidth : _tableWidth;
+      final extra = width - _tableWidth; // table grows -> keep columns aligned
+      return Container(
+        decoration: const BoxDecoration(
+          border: Border(
+            left: BorderSide(color: kBorder),
+            right: BorderSide(color: kBorder),
+            bottom: BorderSide(color: kBorder),
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            flex: 2,
-            child: ElevatedButton(
-              onPressed: _isSaving ? null : _saveInvoice,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: _isEditMode ? kAmber : kNavy,
-                foregroundColor: Colors.white,
-                disabledBackgroundColor: Colors.grey.shade200,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                elevation: 0,
-              ),
-              child: _isSaving
-                  ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
-                  : Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(_isEditMode ? Icons.save_rounded : Icons.add_rounded, size: 20),
-                  const SizedBox(width: 8),
-                  Text(_isEditMode ? 'Update Invoice' : 'Save Invoice',
-                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-                ],
-              ),
-            ),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: width - 20,
+            child: Row(children: [
+              SizedBox(width: cIcon + cItem + extra, child: Align(alignment: Alignment.centerLeft, child: addRowBtn)),
+              const SizedBox(width: cSerial + cDesc, child: Text('TOTAL', textAlign: TextAlign.right, style: bold)),
+              SizedBox(width: cQty, child: Padding(
+                padding: const EdgeInsets.only(left: 6),
+                child: Text(_num(_totalQty), style: bold),
+              )),
+              const SizedBox(width: cUnit + cPrice + cDiscPct),
+              SizedBox(width: cDiscAmt, child: Text(_totalDisc.toStringAsFixed(0), textAlign: TextAlign.right, style: bold)),
+              const SizedBox(width: cTaxPct),
+              SizedBox(width: cTaxAmt, child: Text(_totalTax.toStringAsFixed(0), textAlign: TextAlign.right, style: bold)),
+              SizedBox(width: cAmount, child: Text(_itemsAmount.toStringAsFixed(0), textAlign: TextAlign.right,
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kTextDark))),
+              const SizedBox(width: cDelete),
+            ]),
+          ),
+        ),
+      );
+    });
+  }
+
+  Widget _sumLine(String label, String value, {bool strong = false}) => Padding(
+    padding: const EdgeInsets.only(bottom: 6),
+    child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+      Text(label,
+          style: TextStyle(
+              fontSize: strong ? 13.5 : 12.5,
+              color: strong ? kTextDark : kTextSub,
+              fontWeight: strong ? FontWeight.w700 : FontWeight.w500)),
+      Text(value,
+          style: TextStyle(
+              fontSize: strong ? 15 : 12.5,
+              color: kTextDark,
+              fontWeight: strong ? FontWeight.w800 : FontWeight.w700)),
+    ]),
+  );
+
+  // ═══════════════════════════════════════════════════════════════════
+  // BOTTOM: Terms / Description (left)  +  Payment & totals (right)
+  // ═══════════════════════════════════════════════════════════════════
+  Widget _buildBottomSection() {
+    return LayoutBuilder(builder: (context, constraints) {
+      final isNarrow = constraints.maxWidth < 760;
+      final left = _termsColumn(narrow: isNarrow);
+      final right = _totalsColumn();
+      if (isNarrow) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          right,
+          const SizedBox(height: 18),
+          left,
+        ]);
+      }
+      return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        SizedBox(width: 300, child: left),
+        const SizedBox(width: 20),
+        Expanded(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: _attachButtons(vertical: true),
+          ),
+        ),
+        const SizedBox(width: 20),
+        SizedBox(width: 330, child: right),
+      ]);
+    });
+  }
+
+  Widget _termsColumn({required bool narrow}) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          border: Border.all(color: kBorder),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const Text('Terms & Conditions',
+              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: kTextDark)),
+          const SizedBox(height: 10),
+          DropdownButtonFormField<String>(
+            initialValue: _termsTitle,
+            isExpanded: true,
+            dropdownColor: Colors.white,
+            style: const TextStyle(fontSize: 13, color: kTextDark),
+            decoration: _fieldDecoration(label: 'Title'),
+            items: _termsTitles
+                .map((t) => DropdownMenuItem(value: t, child: Text(t, style: const TextStyle(color: kTextDark))))
+                .toList(),
+            onChanged: (v) => setState(() => _termsTitle = v ?? _termsTitle),
+          ),
+          const SizedBox(height: 10),
+          TextFormField(
+            controller: _termsNotesController,
+            maxLines: 2,
+            style: const TextStyle(fontSize: 13, color: kTextDark),
+            decoration: _fieldDecoration(label: 'Notes'),
           ),
         ]),
       ),
+      // On phones the ADD DESCRIPTION / BANK buttons sit here.
+      if (narrow)
+        Padding(padding: const EdgeInsets.only(top: 12), child: _attachButtons(vertical: false)),
+      if (_showDescriptionField) ...[
+        const SizedBox(height: 12),
+        TextFormField(
+          controller: _descriptionController,
+          maxLines: 3,
+          style: const TextStyle(fontSize: 13, color: kTextDark),
+          decoration: _fieldDecoration(label: 'Description'),
+        ),
+      ],
+      if (_showBankField) ...[
+        const SizedBox(height: 12),
+        TextFormField(
+          controller: _bankDetailsController,
+          maxLines: 3,
+          style: const TextStyle(fontSize: 13, color: kTextDark),
+          decoration: _fieldDecoration(label: 'Bank details (shown on invoice PDF)'),
+        ),
+      ],
+    ]);
+  }
+
+  Widget _attachButtons({required bool vertical}) {
+    Widget btn(IconData icon, String text, bool active, VoidCallback onTap) => OutlinedButton.icon(
+      onPressed: onTap,
+      style: OutlinedButton.styleFrom(
+        foregroundColor: active ? kBlue : kTextMute,
+        side: BorderSide(color: active ? kBlue : kBorder),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+      ),
+      icon: Icon(icon, size: 16),
+      label: Text(text, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+    );
+    final a = btn(Icons.description_outlined, 'ADD DESCRIPTION', _showDescriptionField,
+            () => setState(() => _showDescriptionField = !_showDescriptionField));
+    final b = btn(Icons.account_balance_outlined, 'ADD BANK DETAILS', _showBankField,
+            () => setState(() => _showBankField = !_showBankField));
+    if (vertical) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        SizedBox(width: 190, child: a),
+        const SizedBox(height: 10),
+        SizedBox(width: 190, child: b),
+      ]);
+    }
+    return Wrap(spacing: 10, runSpacing: 10, children: [a, b]);
+  }
+
+  Widget _totalsColumn() {
+    const labelStyle = TextStyle(fontSize: 13, color: kTextSub, fontWeight: FontWeight.w500);
+    Widget line(String label, Widget field) => Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(children: [
+        Expanded(child: Text(label, style: labelStyle)),
+        SizedBox(width: 160, child: field),
+      ]),
+    );
+    final smallPad = const EdgeInsets.symmetric(horizontal: 10, vertical: 9);
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      line(
+        'Payment Type',
+        DropdownButtonFormField<String>(
+          initialValue: _paymentMode,
+          isExpanded: true,
+          dropdownColor: Colors.white,
+          style: const TextStyle(fontSize: 12.5, color: kTextDark),
+          decoration: _fieldDecoration(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5)),
+          items: kPaymentModes
+              .map((m) => DropdownMenuItem(value: m, child: Text(m, overflow: TextOverflow.ellipsis, style: const TextStyle(color: kTextDark))))
+              .toList(),
+          onChanged: (v) => setState(() => _paymentMode = v ?? _paymentMode),
+        ),
+      ),
+      line(
+        'Shipping',
+        TextFormField(
+          controller: _shippingController,
+          textAlign: TextAlign.right,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          onChanged: (_) => _recalc(),
+          style: const TextStyle(fontSize: 13, color: kTextDark),
+          decoration: _fieldDecoration(padding: smallPad),
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Row(children: [
+          SizedBox(
+            width: 22,
+            height: 22,
+            child: Checkbox(
+              value: _roundOffEnabled,
+              activeColor: kBlue,
+              onChanged: (v) => setState(() => _roundOffEnabled = v ?? true),
+            ),
+          ),
+          const SizedBox(width: 8),
+          const Text('Round Off', style: labelStyle),
+          const Spacer(),
+          Container(
+            width: 90,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            decoration: BoxDecoration(border: Border.all(color: kBorder), borderRadius: BorderRadius.circular(6)),
+            child: Text(_roundOffAmount.toStringAsFixed(2),
+                textAlign: TextAlign.right, style: const TextStyle(fontSize: 13, color: kTextDark)),
+          ),
+        ]),
+      ),
+      Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Row(children: [
+          const Expanded(
+            child: Text('Total', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: kTextDark)),
+          ),
+          Container(
+            width: 160,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            decoration: BoxDecoration(
+              color: kHeaderBg,
+              border: Border.all(color: kBorder),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text('₹${_grandTotal.toStringAsFixed(2)}',
+                textAlign: TextAlign.right,
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: kTextDark)),
+          ),
+        ]),
+      ),
+      if (!_isCash)
+        line(
+          'Received',
+          TextFormField(
+            controller: _receivedController,
+            textAlign: TextAlign.right,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            onChanged: (_) => _recalc(),
+            style: const TextStyle(fontSize: 13, color: kTextDark),
+            decoration: _fieldDecoration(padding: smallPad),
+          ),
+        ),
+      Row(children: [
+        Text(_isCash ? 'Received (Cash)' : 'Balance', style: labelStyle),
+        const Spacer(),
+        Text(
+          _isCash ? '₹${_grandTotal.toStringAsFixed(2)}' : '₹${_balance.toStringAsFixed(2)}',
+          style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w800,
+              color: _isCash || _balance <= 0.01 ? kGreen : kRed),
+        ),
+      ]),
+    ]);
+  }
+
+  // ── Footer: Share ▾ | Save ──────────────────────────────────────────
+  Widget _buildFooterBar() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(top: BorderSide(color: kBorder)),
+      ),
+      child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+        PopupMenuButton<String>(
+          tooltip: 'Share',
+          color: Colors.white,
+          onSelected: (v) {
+            if (v == 'print') _printInvoice();
+            if (v == 'pdf') _sharePdf();
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 'print', child: Text('Print / Preview', style: TextStyle(color: kTextDark))),
+            PopupMenuItem(value: 'pdf', child: Text('Share PDF', style: TextStyle(color: kTextDark))),
+          ],
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+            decoration: BoxDecoration(
+              border: Border.all(color: kBorder),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: const Row(mainAxisSize: MainAxisSize.min, children: [
+              Text('Share', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: kTextDark)),
+              SizedBox(width: 10),
+              Icon(Icons.keyboard_arrow_down_rounded, size: 18, color: kTextSub),
+            ]),
+          ),
+        ),
+        const SizedBox(width: 12),
+        SizedBox(
+          height: 44,
+          child: ElevatedButton(
+            onPressed: _isSaving ? null : _saveInvoice,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: kBlue,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(horizontal: 34),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+            ),
+            child: _isSaving
+                ? const SizedBox(
+                width: 18, height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                : Text(_isEditMode ? 'Update' : 'Save',
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+          ),
+        ),
+      ]),
     );
   }
 }

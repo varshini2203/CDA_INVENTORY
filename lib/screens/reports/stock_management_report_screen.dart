@@ -18,6 +18,8 @@ import 'package:cda_inventory/services/excel_export_service.dart'
     hide MonthlySummary, DroneReportRow, ReportService;
 import 'package:cda_inventory/services/pdf_export_service.dart';
 import 'package:cda_inventory/widgets/reports/branch_filter_bar.dart';
+import 'package:cda_inventory/widgets/reports/pdf_preview_page.dart';
+import 'package:cda_inventory/services/stock_management_export.dart';
 
 class StockManagementReportScreen extends StatefulWidget {
   final String? initialBranch; // null = All Branches
@@ -120,37 +122,120 @@ class _StockManagementReportScreenState extends State<StockManagementReportScree
     }
   }
 
-  Future<void> _export({required bool pdf}) async {
-    setState(() => _busy = true);
+  // ── Export: Preview / PDF / Excel ─────────────────────────────────────
+  String get _filterLabel {
+    final parts = <String>[
+      _selectedSource == 'new_product'
+          ? 'New Products'
+          : _selectedSource == 'inventory'
+          ? 'Inventory'
+          : 'All',
+      _selectedBranch == null ? 'All Branches' : branchDisplayName(_selectedBranch),
+      if (_threshold != null) 'Qty <= $_threshold' else if (_lowStockOnly) 'Low stock only',
+    ];
+    return parts.join(' | ');
+  }
+
+  String get _fileLabel {
+    final src = _selectedSource == 'new_product'
+        ? '_NewProducts'
+        : _selectedSource == 'inventory'
+        ? '_Inventory'
+        : '';
+    final qty = _threshold != null ? '_Qty$_threshold' : (_lowStockOnly ? '_Low' : '');
+    return 'Stock_Management$src${qty}_${DateFormat('ddMMMyyyy_HHmm').format(DateTime.now())}';
+  }
+
+  /// Shows a "please wait" box, lets it paint, runs [job], closes the box.
+  Future<T?> _withProgress<T>(String text, Future<T> Function() job) async {
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          backgroundColor: Colors.white,
+          content: Row(children: [
+            const SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 3)),
+            const SizedBox(width: 18),
+            Expanded(child: Text(text, style: const TextStyle(color: Colors.black87, fontSize: 14))),
+          ]),
+        ),
+      ),
+    );
+    // Give the browser time to draw the dialog before the heavy work.
+    await Future<void>.delayed(const Duration(milliseconds: 120));
     try {
-      final now = DateTime.now();
-      final branchSuffix =
-      _selectedBranch == null ? '' : '_${branchDisplayName(_selectedBranch).replaceAll(' ', '')}';
-      final label = '${DateFormat('ddMMMyyyy_HHmm').format(now)}$branchSuffix';
+      return await job();
+    } finally {
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+    }
+  }
+
+  void _showError(String what, Object e) {
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        title: Text('$what failed', style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.w700)),
+        content: SelectableText('$e', style: const TextStyle(color: Colors.black87, fontSize: 13)),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+      ),
+    );
+  }
+
+  bool _checkRows() {
+    if (_rows.isNotEmpty) return true;
+    ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No items to export for this filter'), backgroundColor: kCoral));
+    return false;
+  }
+
+  Future<void> _export({required bool pdf}) async {
+    if (_busy || !_checkRows()) return;
+    setState(() => _busy = true);
+    final rows = List<StockItem>.from(_rows);
+    try {
       if (pdf) {
-        final bytes = await PdfExportService.buildStockItemsReport(_rows, now);
-        await PdfExportService.download(bytes, 'Stock_Management_Report_$label.pdf');
+        final bytes = await _withProgress('Preparing PDF (${rows.length} items)...',
+                () => StockManagementExport.buildPdf(rows, filterLabel: _filterLabel));
+        if (bytes == null) return;
+        await PdfExportService.download(bytes, '$_fileLabel.pdf');
       } else {
-        final bytes = ExcelExportService.buildStockItemsReport(_rows, now);
-        ExcelExportService.download(bytes, 'Stock_Management_Report_$label.xlsx');
+        final bytes = await _withProgress('Preparing Excel (${rows.length} items)...',
+                () async => StockManagementExport.buildExcel(rows, filterLabel: _filterLabel));
+        if (bytes == null || bytes.isEmpty) throw Exception('Excel file came out empty');
+        await ExcelExportService.download(bytes, '$_fileLabel.xlsx');
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('${pdf ? 'PDF' : 'Excel'} downloaded (${rows.length} items)'),
+            backgroundColor: kGreen));
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Export failed: $e'), backgroundColor: kCoral));
-      }
+      _showError(pdf ? 'PDF' : 'Excel', e);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _previewPdf() async {
+    if (_busy || !_checkRows()) return;
     setState(() => _busy = true);
+    final rows = List<StockItem>.from(_rows);
     try {
-      final bytes = await PdfExportService.buildStockItemsReport(_rows, DateTime.now());
-      await PdfExportService.preview(bytes, 'Stock_Management_Report');
+      final bytes = await _withProgress('Preparing preview (${rows.length} items)...',
+              () => StockManagementExport.buildPdf(rows, filterLabel: _filterLabel));
+      if (bytes == null || !mounted) return;
+      setState(() => _busy = false);
+      await Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => PdfPreviewPage(bytes: bytes, title: _fileLabel),
+      ));
+    } catch (e) {
+      _showError('Preview', e);
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted && _busy) setState(() => _busy = false);
     }
   }
 

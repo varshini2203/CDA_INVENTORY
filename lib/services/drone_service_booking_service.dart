@@ -10,6 +10,7 @@
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/drone_service_record.dart';
+import '../constants/drone_service_options.dart';
 import 'activity_log_service.dart';
 import 'drone_service_alert_service.dart';
 
@@ -79,6 +80,8 @@ class DroneServiceBookingService {
               s.serviceType.toLowerCase().contains(q) ||
               s.technician.toLowerCase().contains(q) ||
               (s.customerName ?? '').toLowerCase().contains(q) ||
+              (s.serviceLocation ?? '').toLowerCase().contains(q) ||
+              (s.partsDescription ?? '').toLowerCase().contains(q) ||
               (s.customerPhone ?? '').contains(q);
         }).toList();
       }
@@ -191,31 +194,45 @@ class DroneServiceBookingService {
     }
   }
 
-  // ── DRONE CHECK-IN (arrived at the shop for this service) ─────────────────
+  // ── DRONE CHECK-IN (starts a NEW visit) ───────────────────────────────────
+  // Works for a first visit and for repeat visits on a record that was
+  // already handed over.
 
   Future<ApiResult<bool>> checkIn(
       DroneServiceRecord record, {
         required DateTime at,
         required String by,
+        required String serviceType,
       }) async {
     try {
+      final visits = List<ServiceVisit>.from(record.effectiveVisits);
+      if (visits.isNotEmpty && visits.last.isOpen) {
+        return ApiResult.err('This drone is already checked in.');
+      }
+      visits.add(ServiceVisit(serviceType: serviceType, inAt: at, inBy: by));
+
       final updates = <String, dynamic>{
+        'visits': visits.map((v) => v.toMap()).toList(),
+        // latest-visit mirror
         'checked_in_at': Timestamp.fromDate(at),
         'checked_in_by': by,
+        'checked_out_at': null,
+        'checked_out_by': null,
+        'completed_at': null,
+        'handover_type': null,
         'updated_at': FieldValue.serverTimestamp(),
-        // Moves a booking out of "Scheduled" the moment the drone is
-        // actually handed over, without disturbing an already-active or
-        // already-finished booking's status.
-        if (record.status == 'Scheduled') 'status': 'In Progress',
+        if (record.status != 'Cancelled') 'status': 'In Progress',
       };
       await _services.doc(record.id).update(updates);
       clearCache();
       ActivityLogService.logEdit(
         module: 'Drone Services',
         itemName: '${record.serviceType} — ${record.droneName}',
-        before: {'checked_in': 'No'},
+        before: {'checked_in': record.isDroneCheckedIn ? 'Yes' : 'No'},
         after: {
           'checked_in': 'Yes',
+          'visit_no': visits.length.toString(),
+          'visit_service': serviceType,
           'checked_in_by': by,
           'checked_in_at': at.toIso8601String(),
         },
@@ -226,18 +243,42 @@ class DroneServiceBookingService {
     }
   }
 
-  // ── DRONE CHECK-OUT (handed back after service is done) ───────────────────
+  // ── DRONE CHECK-OUT / HANDOVER (closes the open visit) ───────────────────
+  // handoverType: kHandoverCompleted ('Complete / Handover') or
+  //               kHandoverReturned  ('Return / Handover').
+  // Both stamp the out time + handed-over-by and close the visit.
 
   Future<ApiResult<bool>> checkOut(
       DroneServiceRecord record, {
         required DateTime at,
         required String by,
+        String handoverType = kHandoverCompleted,
+        String? parts,
+        String? note,
       }) async {
     try {
+      final visits = List<ServiceVisit>.from(record.effectiveVisits);
+      if (visits.isEmpty || !visits.last.isOpen) {
+        return ApiResult.err('Drone is not checked in.');
+      }
+      final open = visits.last;
+      if (at.isBefore(open.inAt)) {
+        return ApiResult.err('Check-out time cannot be before check-in time.');
+      }
+      visits[visits.length - 1] = open.copyWith(
+        outAt: at,
+        outBy: by,
+        handoverType: handoverType,
+        parts: (parts ?? '').trim().isEmpty ? null : parts!.trim(),
+        note: (note ?? '').trim().isEmpty ? null : note!.trim(),
+      );
+
       final updates = <String, dynamic>{
+        'visits': visits.map((v) => v.toMap()).toList(),
         'checked_out_at': Timestamp.fromDate(at),
         'checked_out_by': by,
         'completed_at': Timestamp.fromDate(at),
+        'handover_type': handoverType,
         'status': 'Completed',
         'updated_at': FieldValue.serverTimestamp(),
       };
@@ -250,6 +291,7 @@ class DroneServiceBookingService {
         before: {'checked_out': 'No'},
         after: {
           'checked_out': 'Yes',
+          'handover': kHandoverLabels[handoverType] ?? handoverType,
           'checked_out_by': by,
           'checked_out_at': at.toIso8601String(),
         },
