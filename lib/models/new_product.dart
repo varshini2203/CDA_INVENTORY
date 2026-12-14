@@ -86,6 +86,12 @@ class NewProduct {
   // ── Notes ─────────────────────────────────────────────────────────────
   final String notes;
 
+  // ── Serial numbers ────────────────────────────────────────────────────
+  // One serial per unit in stock (4 hinges -> up to 4 serials). Optional:
+  // items without serials (screws, tape) just leave it empty. A sale
+  // removes the sold serials; editing / deleting that sale puts them back.
+  final List<String> serialNumbers;
+
   // ── Timestamps ────────────────────────────────────────────────────────
   final DateTime? createdAt;
   final DateTime? updatedAt;
@@ -112,7 +118,7 @@ class NewProduct {
     required this.productId,
     required this.productName,
     this.productCode = '',
-    this.category = 'General',
+    this.category = '',
     this.brand = '',
     this.modelNumber = '',
     this.description = '',
@@ -148,6 +154,7 @@ class NewProduct {
     this.productImage = '',
     this.invoiceFile = '',
     this.notes = '',
+    this.serialNumbers = const [],
     this.createdAt,
     this.updatedAt,
   });
@@ -183,7 +190,7 @@ class NewProduct {
       productId: id,
       productName: _asString(data['productName']),
       productCode: _asString(data['productCode']),
-      category: _asString(data['category'], 'General'),
+      category: _asString(data['category']),
       brand: _asString(data['brand']),
       modelNumber: _asString(data['modelNumber']),
       description: _asString(data['description']),
@@ -224,6 +231,7 @@ class NewProduct {
       productImage: _asString(data['productImage']),
       invoiceFile: _asString(data['invoiceFile']),
       notes: _asString(data['notes']),
+      serialNumbers: parseSerialList(data['serialNumbers']),
       createdAt: _ts(data['createdAt']),
       updatedAt: _ts(data['updatedAt']),
     );
@@ -276,6 +284,7 @@ class NewProduct {
     'productImage': productImage,
     'invoiceFile': invoiceFile,
     'notes': notes,
+    'serialNumbers': serialNumbers,
   };
 
   /// Human-readable field map used for [ActivityLogService.logEdit] diffs
@@ -316,6 +325,7 @@ class NewProduct {
     if (approvalDate != null) 'Approval Date': approvalDate,
     'Remarks': remarks,
     'Notes': notes,
+    'Serial Numbers': serialNumbers.join(', '),
   };
 
   NewProduct copyWith({
@@ -359,6 +369,7 @@ class NewProduct {
     String? productImage,
     String? invoiceFile,
     String? notes,
+    List<String>? serialNumbers,
     DateTime? createdAt,
     DateTime? updatedAt,
   }) {
@@ -405,10 +416,32 @@ class NewProduct {
       productImage: productImage ?? this.productImage,
       invoiceFile: invoiceFile ?? this.invoiceFile,
       notes: notes ?? this.notes,
+      serialNumbers: serialNumbers ?? this.serialNumbers,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
+}
+
+/// Reads a serial list from Firestore / import: a List, or a text with
+/// commas / new lines. Trims, drops blanks and duplicates, keeps order.
+List<String> parseSerialList(dynamic raw) {
+  final Iterable<String> parts;
+  if (raw is List) {
+    parts = raw.map((e) => (e ?? '').toString());
+  } else if (raw is String) {
+    parts = raw.split(RegExp(r'[,;\n]'));
+  } else {
+    return const [];
+  }
+  final seen = <String>{};
+  final out = <String>[];
+  for (final p in parts) {
+    final v = p.trim();
+    if (v.isEmpty) continue;
+    if (seen.add(v.toLowerCase())) out.add(v);
+  }
+  return out;
 }
 
 /// Single source of truth for the GST option on a New Product.
@@ -549,23 +582,51 @@ class NewProductOptions {
     'Out of Stock',
   ];
 
-  /// Same category list as the shop. 'Other' is the catch-all and must
-  /// stay last. Icons / colours / legacy-value mapping live in
-  /// lib/constants/new_product_categories.dart.
+  /// Default categories (same as the Vyapar category list). These are
+  /// seeded ONCE into the `new_product_categories` collection by
+  /// NewProductCategoryService. After that, categories are managed from the
+  /// Category page (Add / Edit / Delete) — this list is only the seed.
   static const List<String> categories = [
+    '3D PRINT',
     'Accessories',
     'Action Camera',
+    'Aio',
+    'Allenkey',
+    'Antenna',
+    'BAGS',
     'Battery',
-    'Drone Accessories',
-    'Electronics',
-    'Frames',
+    'BLDC Motors',
+    'Camera',
+    'Charger',
+    'Dji Accessories',
+    'DJI DRONE',
+    'Drone',
+    'ESC',
+    'Filter',
+    'Fpv Accessories',
+    'Fpv Camera',
+    'FPV Monitor',
+    'Frame',
+    'GIMBAL',
     'Goggles',
-    'Motors',
-    'Propeller',
-    'R.T.F Drones',
+    'GPS',
+    'LED',
+    'Li ion Battery Cell',
+    'Li po Battery',
+    'LI-HV BATTERY',
+    'LITHUM BATT',
+    'ND FILTERS',
+    'Props',
+    'R&D',
+    'Receiver',
     'Remote Controller',
-    'Video Transmitter & Cameras & Antennas',
-    'Other',
+    'RTF',
+    'SCREWS',
+    'Smoke Stopper',
+    'Stack',
+    'TAPES',
+    'Tools',
+    'VTX',
   ];
 
   static const List<String> units = [

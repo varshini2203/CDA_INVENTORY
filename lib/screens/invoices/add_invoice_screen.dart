@@ -19,6 +19,9 @@ import 'package:cda_inventory/services/new_product_sale_service.dart';
 import 'package:cda_inventory/services/new_product_service.dart';
 import 'package:cda_inventory/widgets/reports/branch_filter_bar.dart';
 import 'package:cda_inventory/constants/payment_modes.dart';
+import 'package:cda_inventory/constants/payment_accounts.dart';
+import 'package:cda_inventory/widgets/common/light_date_picker.dart';
+import 'package:cda_inventory/widgets/common/serial_numbers_dialog.dart';
 
 class AddInvoiceScreen extends StatefulWidget {
   final Invoice? invoiceToEdit;
@@ -57,12 +60,14 @@ class _ItemRow {
   bool get isEmpty =>
       itemController.text.trim().isEmpty && qty == 0 && price == 0;
 
+  /// Serial numbers of this row (stored comma-joined in serialController).
+  List<String> get serials => splitSerials(serialController.text);
+
   InvoiceLineItem toLineItem() => InvoiceLineItem(
     id: id,
     description: itemController.text.trim(),
-    hsnCode: serialController.text.trim().isEmpty
-        ? null
-        : serialController.text.trim(),
+    hsnCode: serials.isEmpty ? null : joinSerials(serials),
+    serialNumbers: serials,
     quantity: qty.round(),
     unit: unit,
     unitPrice: price,
@@ -98,6 +103,9 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
   final _descriptionController = TextEditingController();
   final _bankDetailsController = TextEditingController();
   DateTime _invoiceDate = DateTime.now();
+  // Invoice date as typed text (DD-MM-YYYY) — editable by hand or calendar.
+  final TextEditingController _invoiceDateCtrl =
+  TextEditingController(text: formatDmy(DateTime.now(), sep: '-'));
 
   String _customerName = '';
   List<CustomerDetails> _customerSuggestions = [];
@@ -174,6 +182,8 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
   @override
   void initState() {
     super.initState();
+    // New invoice: start with the default payment mode's bank details.
+    _bankDetailsController.text = paymentAccountFor(_paymentMode).bankDetailsText;
     if (_isEditMode) {
       final inv = widget.invoiceToEdit!;
       _invoiceNoController.text = inv.invoiceNo;
@@ -192,19 +202,23 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
       _termsTitle = inv.termsTitle;
       _termsNotesController.text = inv.termsNotes ?? _termsNotesController.text;
       _descriptionController.text = inv.notes ?? '';
-      _bankDetailsController.text = inv.bankDetails ?? '';
+      // Saved bank text; old invoices without one get their mode's account.
+      _bankDetailsController.text = (inv.bankDetails ?? '').trim().isEmpty
+          ? paymentAccountFor(_paymentMode).bankDetailsText
+          : inv.bankDetails!;
       _showDescriptionField = (inv.notes ?? '').isNotEmpty;
       _shippingController.text = inv.shipping.toStringAsFixed(2);
       _shippingTaxRate = inv.shippingTaxRate;
       _roundOffEnabled = inv.roundOffEnabled;
       _invoiceDate = inv.purchaseDateTime ?? DateTime.now();
+      _invoiceDateCtrl.text = formatDmy(_invoiceDate, sep: '-');
 
       if (inv.usesLineItems) {
         for (final li in inv.lineItems) {
           final row = _ItemRow(id: li.id, unit: li.unit, taxPercent: li.taxPercent)
             ..newProductId = li.newProductId;
           row.itemController.text = li.description;
-          row.serialController.text = li.hsnCode ?? '';
+          row.serialController.text = joinSerials(li.serialNumbers);
           row.qtyController.text = li.quantity.toString();
           row.priceController.text = li.unitPrice.toStringAsFixed(2);
           row.discController.text = li.discountPercent.toStringAsFixed(0);
@@ -284,6 +298,7 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
 
   @override
   void dispose() {
+    _invoiceDateCtrl.dispose();
     _invoiceNoController.dispose();
     _phoneController.dispose();
     _emailController.dispose();
@@ -333,11 +348,87 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
     });
   }
 
+  /// Serials still in stock for the New Product picked in [row], minus
+  /// those already chosen in other rows of this invoice.
+  List<String> _stockSerialsFor(_ItemRow row) {
+    final pid = row.newProductId;
+    if (pid == null) return const [];
+    List<String> stock = const [];
+    for (final p in _productSuggestions) {
+      if (p.product.productId == pid) {
+        stock = p.product.serialNumbers;
+        break;
+      }
+    }
+    final usedElsewhere = <String>{
+      for (final r in _rows)
+        if (!identical(r, row) && r.newProductId == pid)
+          ...r.serials.map((e) => e.toLowerCase()),
+    };
+    return stock.where((s) => !usedElsewhere.contains(s.toLowerCase())).toList();
+  }
+
   Future<void> _pickInvoiceDate() async {
-    // Date is stamped automatically — not editable.
+    final picked = await showLightDatePicker(
+      context: context,
+      initialDate: parseDmy(_invoiceDateCtrl.text) ?? _invoiceDate,
+      helpText: 'Select Invoice Date',
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _invoiceDate = picked;
+      _invoiceDateCtrl.text = formatDmy(picked, sep: '-');
+    });
+  }
+
+  Widget _invoiceDateField(Color accentColor) {
+    return TextFormField(
+      controller: _invoiceDateCtrl,
+      keyboardType: TextInputType.datetime,
+      inputFormatters: dmyInputFormatters(sep: '-'),
+      style: const TextStyle(
+          fontSize: 14, fontWeight: FontWeight.w600, color: kNavy),
+      onChanged: (v) {
+        final dt = parseDmy(v);
+        if (dt != null) _invoiceDate = dt;
+      },
+      validator: (v) {
+        if (v == null || v.trim().isEmpty) return 'Invoice date is required';
+        if (parseDmy(v) == null) return 'Enter a valid date (DD-MM-YYYY)';
+        return null;
+      },
+      decoration: InputDecoration(
+        labelText: 'Invoice Date * (DD-MM-YYYY)',
+        hintText: 'DD-MM-YYYY',
+        labelStyle: TextStyle(color: Colors.grey.shade600, fontSize: 13),
+        floatingLabelStyle: TextStyle(color: accentColor),
+        prefixIcon:
+        Icon(Icons.calendar_today_rounded, size: 18, color: accentColor),
+        suffixIcon: IconButton(
+          tooltip: 'Pick from calendar',
+          icon: Icon(Icons.edit_calendar_rounded, color: accentColor),
+          onPressed: _pickInvoiceDate,
+        ),
+        filled: true,
+        fillColor: Colors.grey.shade50,
+        contentPadding:
+        const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+        border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: accentColor, width: 1.5)),
+        enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: accentColor, width: 1.5)),
+        focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: accentColor, width: 2)),
+      ),
+    );
   }
 
   Invoice _buildInvoiceFromForm() {
+    // Use whatever date is in the box right now (typed or picked).
+    _invoiceDate = parseDmy(_invoiceDateCtrl.text) ?? _invoiceDate;
     final lineItems = _validRows.map((r) => r.toLineItem()).toList();
 
     // Payment is recorded only when "Paid" is ticked. The received amount
@@ -414,6 +505,22 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
     }
 
     for (final r in _validRows) {
+      if (serialsHaveDuplicates(
+          r.serialController.text.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toList())) {
+        _showSnack(
+          '"${r.itemController.text.trim()}" has the same serial number twice',
+          isError: true,
+        );
+        return;
+      }
+      if (r.serials.length > r.qty.round()) {
+        _showSnack(
+          '"${r.itemController.text.trim()}" has ${r.serials.length} serial numbers '
+              'but qty is ${r.qty.round()}',
+          isError: true,
+        );
+        return;
+      }
       if (r.newProductId != null && r.qty > r.maxQty) {
         _showSnack(
           '"${r.itemController.text.trim()}" – only ${r.maxQty} in stock',
@@ -717,27 +824,7 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
                   ),
                 ),
               const SizedBox(height: 14),
-              GestureDetector(
-                onTap: _pickInvoiceDate,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade50,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: accentColor, width: 1.5),
-                  ),
-                  child: Row(children: [
-                    Icon(Icons.calendar_today_rounded, size: 18, color: accentColor),
-                    const SizedBox(width: 10),
-                    Text(
-                      'Invoice Date: ${_invoiceDate.day.toString().padLeft(2, '0')}-${_invoiceDate.month.toString().padLeft(2, '0')}-${_invoiceDate.year}',
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy),
-                    ),
-                    const Spacer(),
-                    Icon(Icons.keyboard_arrow_down_rounded, color: Colors.grey.shade400),
-                  ]),
-                ),
-              ),
+              _invoiceDateField(accentColor),
               const SizedBox(height: 14),
               _stateDropdown(accentColor),
             ]),
@@ -807,6 +894,8 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
             _sectionLabel('BANK DETAILS'),
             const SizedBox(height: 10),
             _card(children: [
+              _sellerInfo(),
+              const SizedBox(height: 10),
               _field(
                 controller: _bankDetailsController,
                 label: 'Bank Details',
@@ -944,6 +1033,47 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
     );
   }
 
+  /// Which company / bank this invoice goes out under (from Payment Mode).
+  Widget _sellerInfo() {
+    final acc = paymentAccountFor(_paymentMode);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: kTeal.withValues(alpha: 0.07),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: kTeal.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.business_rounded, size: 20, color: kTeal),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Invoice from (auto, by Payment Mode: $_paymentMode)',
+                    style: TextStyle(
+                        fontSize: 11.5,
+                        color: Colors.grey.shade700,
+                        fontWeight: FontWeight.w600)),
+                const SizedBox(height: 3),
+                Text(acc.companyName,
+                    style: const TextStyle(
+                        fontSize: 14, color: kNavy, fontWeight: FontWeight.w800)),
+                Text('GSTIN: ${acc.gstin}',
+                    style: const TextStyle(fontSize: 12.5, color: Colors.black87)),
+                Text(acc.companyAddress,
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _paymentModeToggle() {
     return Container(
       width: double.infinity,
@@ -995,7 +1125,13 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
               ))
                   .toList(),
               onChanged: (v) {
-                if (v != null) setState(() => _paymentMode = v);
+                if (v == null) return;
+                setState(() {
+                  _paymentMode = v;
+                  // Fetch this mode's bank details automatically.
+                  _bankDetailsController.text =
+                      paymentAccountFor(v).bankDetailsText;
+                });
               },
             ),
           ),
@@ -1289,11 +1425,7 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
         const SizedBox(height: 8),
         _itemAutocomplete(row, accentColor),
         const SizedBox(height: 10),
-        Row(children: [
-          Expanded(flex: 3, child: _smallField(controller: row.serialController, label: 'Serial/HSN No.', accentColor: accentColor)),
-          const SizedBox(width: 8),
-          Expanded(flex: 2, child: _unitDropdown(row, accentColor)),
-        ]),
+        _unitDropdown(row, accentColor),
         const SizedBox(height: 10),
         Row(children: [
           Expanded(
@@ -1326,6 +1458,20 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
             ),
           ),
         ]),
+        const SizedBox(height: 10),
+        // One serial per unit, typed right here. Stock serials of the
+        // picked New Product show as chips above the table.
+        SerialNumbersTable(
+          key: ValueKey('sn|${row.id}|${row.newProductId}'),
+          quantity: row.qty.round(),
+          initial: row.serials,
+          pickFrom: _stockSerialsFor(row),
+          compact: true,
+          maxTableHeight: 260,
+          title: 'Serial Numbers',
+          onChanged: (list) =>
+              setState(() => row.serialController.text = joinSerials(list)),
+        ),
         const SizedBox(height: 10),
         _taxDropdown(row, accentColor),
         const SizedBox(height: 10),
@@ -1366,6 +1512,7 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
           row.maxQty = sel.remaining;
           row.itemController.text = p.productName;
           row.qtyController.text = '1';
+          row.serialController.clear(); // new product -> pick its serials
           row.priceController.text = p.salePrice.toStringAsFixed(2);
           // Tax dropdown only knows 0/5/12/18/28 – anything else -> no tax.
           row.taxPercent = _taxRates.contains(p.gstRate) ? p.gstRate : 0;

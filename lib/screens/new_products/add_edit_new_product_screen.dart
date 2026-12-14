@@ -12,6 +12,9 @@ import 'package:cda_inventory/services/new_product_service.dart';
 import 'package:cda_inventory/services/current_user_service.dart';
 import 'package:cda_inventory/widgets/common/auto_user_field.dart';
 import 'package:cda_inventory/screens/new_products/add_item_dialog.dart';
+import 'package:cda_inventory/widgets/products/new_product_category_picker.dart';
+import 'package:cda_inventory/widgets/common/light_date_picker.dart';
+import 'package:cda_inventory/widgets/common/serial_numbers_dialog.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  ADD / EDIT NEW PRODUCT SCREEN
@@ -37,7 +40,7 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
   late final TextEditingController _brand;
   late final TextEditingController _modelNumber;
   late final TextEditingController _description;
-  String _category = 'Other';
+  String _category = ''; // '' = not in any category
   // Vyapar "Add Item" extras (all optional)
   late final TextEditingController _itemHsn;
   late final TextEditingController _saleDiscount;
@@ -61,8 +64,12 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
   late final TextEditingController _vendorEmail;
   late final TextEditingController _purchaseCost;
   late final TextEditingController _quantity;
+  // One serial per unit (qty 4 -> up to 4 serials). Optional.
+  List<String> _serials = [];
   String _unit = 'Pcs';
   late DateTime _purchaseDate;
+  // Billing date as typed text (dd/MM/yyyy) — editable by hand or calendar.
+  late final TextEditingController _billingDateCtrl;
 
   // Stock & Pricing Information (mirrors the Stock Summary Report columns:
   // Sale Price, Available Quantity for Sale, Reserved Quantity, Stock Value)
@@ -115,8 +122,7 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
     _brand = TextEditingController(text: e?.brand ?? '');
     _modelNumber = TextEditingController(text: e?.modelNumber ?? '');
     _description = TextEditingController(text: e?.description ?? '');
-    // Legacy / imported values (e.g. 'General', 'Batteries') are mapped to
-    // the current list instead of being silently reset.
+    // Keep the saved category as-is ('' / 'General' = no category).
     _category = NewProductCategories.normalize(e?.category);
     _listedOnWebsite = e?.listedOnWebsite;
     _itemHsn = TextEditingController(text: e?.itemHsn ?? '');
@@ -140,10 +146,12 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
             ? ''
             : e.purchaseCost.toStringAsFixed(2));
     _quantity = TextEditingController(text: e == null ? '1' : '${e.quantity}');
+    _serials = List<String>.from(e?.serialNumbers ?? const <String>[]);
     _unit = (e != null && NewProductOptions.units.contains(e.unit))
         ? e.unit
         : 'Pcs';
     _purchaseDate = e?.purchaseDate ?? DateTime.now();
+    _billingDateCtrl = TextEditingController(text: _fmtDmy(_purchaseDate));
 
     _salePrice = TextEditingController(
         text: e == null || e.salePrice == 0
@@ -215,6 +223,7 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
 
   @override
   void dispose() {
+    _billingDateCtrl.dispose();
     _nameFocus.dispose();
     _itemHsn.dispose();
     _saleDiscount.dispose();
@@ -249,6 +258,16 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
   }
 
   void _refreshStockPreview() => setState(() {});
+
+  // ── Serial numbers: one per unit, typed right here in a table ───────
+  Widget _serialNumbersSection() {
+    return SerialNumbersTable(
+      quantity: int.tryParse(_quantity.text.trim()) ?? 0,
+      initial: _serials,
+      title: 'Serial Numbers (optional)',
+      onChanged: (list) => _serials = list,
+    );
+  }
 
   // ── Live stock-status preview ────────────────────────────────────────
   // These products are sale stock: bought in, sold to customers, and
@@ -299,8 +318,67 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
       double.tryParse(_salePrice.text.trim()) ?? 0;
 
   // ── Date picker ───────────────────────────────────────────────────────
+  // Billing date can be typed (DD/MM/YYYY) or picked from the calendar.
+  static String _fmtDmy(DateTime d) => formatDmy(d);
+  static DateTime? _parseDmy(String text) => parseDmy(text);
+
+  void _onBillingDateTyped(String v) {
+    final dt = _parseDmy(v);
+    if (dt != null) _purchaseDate = dt;
+  }
+
   Future<void> _pickPurchaseDate() async {
-    // Date is stamped automatically — not editable.
+    final picked = await showLightDatePicker(
+      context: context,
+      initialDate: _parseDmy(_billingDateCtrl.text) ?? _purchaseDate,
+      helpText: 'Select Billing Date',
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _purchaseDate = picked;
+      _billingDateCtrl.text = _fmtDmy(picked);
+    });
+  }
+
+  Widget _billingDateField() {
+    return TextFormField(
+      controller: _billingDateCtrl,
+      keyboardType: TextInputType.datetime,
+      style: const TextStyle(color: Colors.black87, fontSize: 14),
+      inputFormatters: dmyInputFormatters(),
+      onChanged: _onBillingDateTyped,
+      validator: (v) {
+        if (v == null || v.trim().isEmpty) return 'Billing date is required';
+        if (_parseDmy(v) == null) return 'Enter a valid date (DD/MM/YYYY)';
+        return null;
+      },
+      decoration: InputDecoration(
+        labelText: 'Billing Date * (DD/MM/YYYY)',
+        hintText: 'DD/MM/YYYY',
+        labelStyle: TextStyle(color: Colors.grey.shade600),
+        floatingLabelStyle: const TextStyle(color: _accent),
+        prefixIcon:
+        const Icon(Icons.calendar_today_rounded, color: _accent, size: 20),
+        suffixIcon: IconButton(
+          tooltip: 'Pick from calendar',
+          icon: const Icon(Icons.edit_calendar_rounded, color: _accent),
+          onPressed: _pickPurchaseDate,
+        ),
+        border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: BorderSide(color: Colors.grey.shade300)),
+        enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: BorderSide(color: Colors.grey.shade300)),
+        focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(color: _accent, width: 1.5)),
+        filled: true,
+        fillColor: Colors.grey.shade50,
+        contentPadding:
+        const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+      ),
+    );
   }
 
   // ── Attachments ───────────────────────────────────────────────────────
@@ -381,6 +459,16 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
       return;
     }
 
+    if (serialsHaveDuplicates(_serials)) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('Same serial number entered twice - please fix it'),
+        backgroundColor: Colors.red.shade700,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ));
+      return;
+    }
+
     if (_listedOnWebsite == null) {
       setState(() => _groupError = true);
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -433,7 +521,7 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
         vendorName: _vendorName.text.trim(),
         vendorContact: _vendorContact.text.trim(),
         vendorEmail: _vendorEmail.text.trim(),
-        purchaseDate: _purchaseDate,
+        purchaseDate: _parseDmy(_billingDateCtrl.text) ?? _purchaseDate,
         purchaseCost: double.tryParse(_purchaseCost.text.trim()) ?? 0,
         quantity: int.tryParse(_quantity.text.trim()) ?? 0,
         unit: _unit,
@@ -457,6 +545,10 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
         productImage: productImage,
         invoiceFile: invoiceFile,
         notes: _notes.text.trim(),
+        // Never keep more serials than units in stock.
+        serialNumbers: _serials
+            .take(int.tryParse(_quantity.text.trim()) ?? 0)
+            .toList(),
       );
 
       if (_isEdit) {
@@ -547,12 +639,32 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
                     keyboardType: TextInputType.number,
                   ),
                   const SizedBox(height: 14),
-                  _dropdown(
-                    label: 'Category (Optional)',
-                    icon: Icons.category_rounded,
+                  // Category — live list from the Category page. Picking one
+                  // here puts this product inside that category.
+                  NewProductCategoryPicker(
                     value: _category,
-                    items: NewProductOptions.categories,
-                    onChanged: (v) => setState(() => _category = v!),
+                    onChanged: (v) => setState(() => _category = v),
+                    decoration: InputDecoration(
+                      labelText: 'Category',
+                      labelStyle: TextStyle(color: Colors.grey.shade600),
+                      floatingLabelStyle: const TextStyle(color: _accent),
+                      prefixIcon: const Icon(Icons.category_rounded,
+                          color: _accent, size: 20),
+                      border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: Colors.grey.shade300)),
+                      enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: Colors.grey.shade300)),
+                      focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide:
+                          const BorderSide(color: _accent, width: 1.5)),
+                      filled: true,
+                      fillColor: Colors.grey.shade50,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 14),
+                    ),
                   ),
                   const SizedBox(height: 14),
                   _field(
@@ -567,6 +679,8 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
                       return null;
                     },
                   ),
+                  const SizedBox(height: 10),
+                  _serialNumbersSection(),
                   const SizedBox(height: 14),
                   _groupPicker(),
                   const SizedBox(height: 14),
@@ -608,11 +722,7 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
                     keyboardType: TextInputType.phone,
                   ),
                   const SizedBox(height: 14),
-                  InkWell(
-                    onTap: _pickPurchaseDate,
-                    borderRadius: BorderRadius.circular(10),
-                    child: _dateBox(label: 'Billing Date *', date: _purchaseDate),
-                  ),
+                  _billingDateField(),
                 ]),
                 const SizedBox(height: 16),
                 _sectionLabel('Stock & Pricing'),
@@ -1072,47 +1182,6 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
     );
   }
 
-  Widget _dateBox({
-    required String label,
-    required DateTime? date,
-    String placeholder = 'Select date',
-  }) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-      decoration: BoxDecoration(
-        color: Colors.grey.shade50,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.grey.shade300),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.calendar_today_rounded, size: 20, color: _accent),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label,
-                    style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
-                const SizedBox(height: 2),
-                Text(
-                  date == null ? placeholder : _formatDate(date),
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: date == null ? Colors.grey.shade400 : Colors.black87,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Icon(Icons.edit_rounded, size: 16, color: Colors.grey.shade400),
-        ],
-      ),
-    );
-  }
-
   Widget _attachmentTile({
     required String label,
     required IconData icon,
@@ -1207,16 +1276,6 @@ class _AddEditNewProductScreenState extends State<AddEditNewProductScreen> {
     } catch (_) {
       return Uint8List(0);
     }
-  }
-
-  String _formatDate(DateTime date) {
-    const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-    ];
-    final day = date.day.toString().padLeft(2, '0');
-    final month = months[date.month - 1];
-    return '$day $month ${date.year}';
   }
 
   // Product Name with suggestions: focus the box and every existing New

@@ -15,6 +15,7 @@ import 'package:image/image.dart' as img;
 import 'package:printing/printing.dart';
 import 'package:cda_inventory/models/purchase.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
+import 'package:cda_inventory/widgets/common/serial_numbers_dialog.dart';
 import 'package:cda_inventory/models/customer_details.dart';
 import 'package:cda_inventory/models/product.dart';
 import 'package:cda_inventory/services/purchase_service.dart';
@@ -50,10 +51,14 @@ class _ItemRow {
 
   bool get isEmpty => itemController.text.trim().isEmpty && qty == 0 && price == 0;
 
+  /// Serial numbers of this row (stored comma-joined in serialController).
+  List<String> get serials => splitSerials(serialController.text);
+
   InvoiceLineItem toLineItem() => InvoiceLineItem(
     id: id,
     description: itemController.text.trim(),
-    hsnCode: serialController.text.trim().isEmpty ? null : serialController.text.trim(),
+    hsnCode: serials.isEmpty ? null : joinSerials(serials),
+    serialNumbers: serials,
     quantity: qty.round(),
     unit: unit,
     unitPrice: price,
@@ -183,7 +188,7 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
       for (final li in p.lineItems) {
         final row = _ItemRow(id: li.id, unit: li.unit, taxPercent: li.taxPercent);
         row.itemController.text = li.description;
-        row.serialController.text = li.hsnCode ?? '';
+        row.serialController.text = joinSerials(li.serialNumbers);
         row.qtyController.text = li.quantity.toString();
         row.priceController.text = li.unitPrice.toString();
         row.discPercentController.text = li.discountPercent.toString();
@@ -434,6 +439,25 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
     if (_partyNameController.text.trim().isEmpty) {
       _showSnack('Party name is required', isError: true);
       return;
+    }
+
+    for (final r in validRows) {
+      if (serialsHaveDuplicates(
+          r.serialController.text.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toList())) {
+        _showSnack(
+          '"${r.itemController.text.trim()}" has the same serial number twice',
+          isError: true,
+        );
+        return;
+      }
+      if (r.serials.length > r.qty.round()) {
+        _showSnack(
+          '"${r.itemController.text.trim()}" has ${r.serials.length} serial numbers '
+              'but qty is ${r.qty.round()}',
+          isError: true,
+        );
+        return;
+      }
     }
 
     setState(() => _isSaving = true);
@@ -885,11 +909,7 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
           ),
         ]),
         const SizedBox(height: 8),
-        Row(children: [
-          Expanded(child: _cardField(row.serialController, hint: '—', label: 'Serial no.')),
-          const SizedBox(width: 10),
-          Expanded(child: _cardField(row.descController, hint: '—', label: 'Description')),
-        ]),
+        _cardField(row.descController, hint: '—', label: 'Description'),
         const SizedBox(height: 8),
         Row(children: [
           Expanded(child: _cardField(row.qtyController, hint: '0', label: 'Qty', numeric: true)),
@@ -911,6 +931,18 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
             ),
           ),
         ]),
+        const SizedBox(height: 8),
+        // One serial per unit, typed right here.
+        SerialNumbersTable(
+          key: ValueKey('sn|${row.id}'),
+          quantity: row.qty.round(),
+          initial: row.serials,
+          compact: true,
+          maxTableHeight: 240,
+          title: 'Serial Numbers',
+          onChanged: (list) =>
+              setState(() => row.serialController.text = joinSerials(list)),
+        ),
         const SizedBox(height: 8),
         Row(children: [
           Expanded(child: _cardField(row.priceController, hint: '0', label: 'Price/unit', numeric: true)),
@@ -1049,7 +1081,8 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
     return Container(
       decoration: const BoxDecoration(border: Border(top: BorderSide(color: kBorder))),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
         SizedBox(
           width: cIcon,
           child: Text('${index + 1}', style: const TextStyle(fontSize: 12, color: kTextMute)),
@@ -1060,11 +1093,18 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
         ),
         SizedBox(
           width: cSerial,
-          child: Row(children: [
-            const Icon(Icons.reorder_rounded, size: 14, color: kTextMute),
-            const SizedBox(width: 4),
-            Expanded(child: _cellField(row.serialController, hint: '')),
-          ]),
+          // One serial per unit -> tap to enter them all.
+          child: Text(
+            row.qty.round() <= 0
+                ? '-'
+                : '${row.serials.length}/${row.qty.round()} below',
+            style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: row.serials.length >= row.qty.round() && row.qty.round() > 0
+                    ? const Color(0xFF00A884)
+                    : kTextMute),
+          ),
         ),
         SizedBox(width: cDesc, child: _cellField(row.descController, hint: '')),
         SizedBox(width: cQty, child: _cellField(row.qtyController, hint: '', numeric: true)),
@@ -1124,9 +1164,33 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
           ),
         ),
       ]),
+        _serialSubRow(row),
+      ]),
     );
   }
 
+
+  // Serial numbers for one item row, typed right under it (one per unit).
+  Widget _serialSubRow(_ItemRow row) {
+    final q = row.qty.round();
+    if (q <= 0) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, left: cIcon, bottom: 4),
+      child: SizedBox(
+        width: 560,
+        child: SerialNumbersTable(
+          key: ValueKey('sn|${row.id}'),
+          quantity: q,
+          initial: row.serials,
+          compact: true,
+          maxTableHeight: 240,
+          title: 'Serial Numbers - ${row.itemController.text.trim().isEmpty ? 'Item' : row.itemController.text.trim()}',
+          onChanged: (list) =>
+              setState(() => row.serialController.text = joinSerials(list)),
+        ),
+      ),
+    );
+  }
   Widget _cellField(TextEditingController controller, {required String hint, bool numeric = false}) {
     return TextFormField(
       controller: controller,
