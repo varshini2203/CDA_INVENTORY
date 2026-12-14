@@ -7,8 +7,8 @@
 //   Indian Bank, Indian Razor Pay     -> Skylynk (proprietor), Indian Bank
 //   JP HDFC                           -> Skylynk (proprietor) as seller,
 //                                        HDFC Bank (Jagannathan.p)
-//   Cash                              -> Skylynk (proprietor), Indian Bank
-//                                        (same as before this change)
+//   Cash                              -> Skylynk (proprietor) as seller,
+//                                        NO bank details on the invoice
 //
 // Change an account here and it updates the New Sale screen and the
 // invoice PDF.
@@ -92,7 +92,16 @@ const PaymentAccount kHdfcAccount = PaymentAccount(
   ifsc: 'HDFC0008561',
 );
 
-/// Account for a payment mode. Unknown modes / Cash -> Indian Bank.
+/// Cash payments print no bank details on the invoice.
+bool paymentModeShowsBank(String? mode) =>
+    (mode ?? '').trim().toLowerCase() != 'cash';
+
+/// Bank text for a payment mode ('' for Cash).
+String bankTextForMode(String? mode) =>
+    paymentModeShowsBank(mode) ? paymentAccountFor(mode).bankDetailsText : '';
+
+/// Account for a payment mode. Unknown modes / Cash -> Indian Bank
+/// (Cash uses it only for the seller details, never for bank details).
 PaymentAccount paymentAccountFor(String? mode) {
   switch ((mode ?? '').trim()) {
     case 'Axis Bank':

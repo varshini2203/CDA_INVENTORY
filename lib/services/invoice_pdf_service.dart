@@ -186,6 +186,8 @@ class InvoicePdfService {
     final party = inv.customer?.name ?? inv.vendorName;
     final status = inv.effectiveStatus;
     final hasBank = (inv.bankDetails ?? '').trim().isNotEmpty;
+    // Cash invoices show no bank details box.
+    final showBank = paymentModeShowsBank(inv.paymentMode);
     // Seller + bank follow the invoice's Payment Mode
     // (Axis -> Skylynk Unmanned Systems Pvt Ltd, Indian Bank / HDFC ->
     // Skylynk proprietor). See constants/payment_accounts.dart.
@@ -498,7 +500,9 @@ class InvoicePdfService {
                       children: [
                         pw.Expanded(
                           flex: 5,
-                          child: pw.Container(
+                          child: !showBank
+                              ? pw.SizedBox()
+                              : pw.Container(
                             padding: const pw.EdgeInsets.fromLTRB(12, 10, 12, 10),
                             decoration: const pw.BoxDecoration(
                               color: _skyBg,

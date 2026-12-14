@@ -183,7 +183,7 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
   void initState() {
     super.initState();
     // New invoice: start with the default payment mode's bank details.
-    _bankDetailsController.text = paymentAccountFor(_paymentMode).bankDetailsText;
+    _bankDetailsController.text = bankTextForMode(_paymentMode);
     if (_isEditMode) {
       final inv = widget.invoiceToEdit!;
       _invoiceNoController.text = inv.invoiceNo;
@@ -203,9 +203,11 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
       _termsNotesController.text = inv.termsNotes ?? _termsNotesController.text;
       _descriptionController.text = inv.notes ?? '';
       // Saved bank text; old invoices without one get their mode's account.
-      _bankDetailsController.text = (inv.bankDetails ?? '').trim().isEmpty
-          ? paymentAccountFor(_paymentMode).bankDetailsText
-          : inv.bankDetails!;
+      _bankDetailsController.text = !paymentModeShowsBank(_paymentMode)
+          ? ''
+          : ((inv.bankDetails ?? '').trim().isEmpty
+          ? bankTextForMode(_paymentMode)
+          : inv.bankDetails!);
       _showDescriptionField = (inv.notes ?? '').isNotEmpty;
       _shippingController.text = inv.shipping.toStringAsFixed(2);
       _shippingTaxRate = inv.shippingTaxRate;
@@ -487,7 +489,8 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
       termsNotes: _termsNotesController.text.trim().isEmpty
           ? null
           : _termsNotesController.text.trim(),
-      bankDetails: _bankDetailsController.text.trim().isEmpty
+      bankDetails: !paymentModeShowsBank(_paymentMode) ||
+          _bankDetailsController.text.trim().isEmpty
           ? null
           : _bankDetailsController.text.trim(),
     );
@@ -896,15 +899,38 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
             _card(children: [
               _sellerInfo(),
               const SizedBox(height: 10),
-              _field(
-                controller: _bankDetailsController,
-                label: 'Bank Details',
-                hint: 'Bank name, A/C no., IFSC, account holder',
-                icon: Icons.account_balance_outlined,
-                capitalization: TextCapitalization.characters,
-                maxLines: 4,
-                accentColor: accentColor,
-              ),
+              if (!paymentModeShowsBank(_paymentMode))
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.grey.shade300),
+                  ),
+                  child: Row(children: [
+                    Icon(Icons.payments_outlined, size: 20, color: Colors.grey.shade700),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                          'Cash payment - no bank details will be shown on the invoice.',
+                          style: TextStyle(
+                              fontSize: 13,
+                              color: Colors.grey.shade800,
+                              fontWeight: FontWeight.w600)),
+                    ),
+                  ]),
+                )
+              else
+                _field(
+                  controller: _bankDetailsController,
+                  label: 'Bank Details',
+                  hint: 'Bank name, A/C no., IFSC, account holder',
+                  icon: Icons.account_balance_outlined,
+                  capitalization: TextCapitalization.characters,
+                  maxLines: 4,
+                  accentColor: accentColor,
+                ),
             ]),
 
             const SizedBox(height: 20),
@@ -1129,8 +1155,8 @@ class _AddInvoiceScreenState extends State<AddInvoiceScreen> {
                 setState(() {
                   _paymentMode = v;
                   // Fetch this mode's bank details automatically.
-                  _bankDetailsController.text =
-                      paymentAccountFor(v).bankDetailsText;
+                  // Cash -> no bank details.
+                  _bankDetailsController.text = bankTextForMode(v);
                 });
               },
             ),
