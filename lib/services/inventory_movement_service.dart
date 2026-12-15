@@ -11,6 +11,12 @@
 //     the detail screen (the other side, if it hasn't happened yet).
 //   - Manually-typed items (no productId) don't touch `products` at all —
 //     same behaviour as before.
+//
+//   ⚠ STOCK LINK SWITCHED OFF (kMovementAdjustsStock = false):
+//     Inventory Movement no longer changes ANY product quantity. It only
+//     records who took what, when, and when it came back. This keeps New
+//     Products stock untouched when items are checked out / in here.
+//     Set it back to true only if movements should change stock again.
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 
@@ -21,6 +27,10 @@ import 'staff_reward_service.dart';
 
 /// Which action to perform immediately at creation time.
 enum MovementAction { checkOut, checkIn }
+
+/// false = Inventory Movement never changes product stock (New Products,
+/// Search Products, etc. stay exactly as they are).
+const bool kMovementAdjustsStock = false;
 
 class InventoryMovementService {
   static const String _module = 'Inventory Movement';
@@ -179,7 +189,9 @@ class InventoryMovementService {
 
     // Read current stock for every item that has a productId, so we can
     // validate + adjust it in the same batch as the movement write.
-    final withProductId = items.where((i) => i.productId.isNotEmpty).toList();
+    final withProductId = kMovementAdjustsStock
+        ? items.where((i) => i.productId.isNotEmpty).toList()
+        : <MovementItem>[]; // stock link off — nothing to adjust
     final prodSnaps = await Future.wait(
       withProductId.map((i) => _products.doc(i.productId).get()),
     );
@@ -271,7 +283,9 @@ class InventoryMovementService {
       throw Exception('Already checked out.');
     }
 
-    final withProductId = m.items.where((i) => i.productId.isNotEmpty).toList();
+    final withProductId = kMovementAdjustsStock
+        ? m.items.where((i) => i.productId.isNotEmpty).toList()
+        : <MovementItem>[]; // stock link off — nothing to adjust
     final prodSnaps = await Future.wait(
       withProductId.map((i) => _products.doc(i.productId).get()),
     );
@@ -325,7 +339,9 @@ class InventoryMovementService {
       throw Exception('Already checked in.');
     }
 
-    final withProductId = m.items.where((i) => i.productId.isNotEmpty).toList();
+    final withProductId = kMovementAdjustsStock
+        ? m.items.where((i) => i.productId.isNotEmpty).toList()
+        : <MovementItem>[]; // stock link off — nothing to adjust
     final prodSnaps = await Future.wait(
       withProductId.map((i) => _products.doc(i.productId).get()),
     );
@@ -421,7 +437,9 @@ class InventoryMovementService {
     if (!snap.exists) return;
     final m = InventoryMovement.fromDoc(snap);
 
-    final withProductId = m.items.where((i) => i.productId.isNotEmpty).toList();
+    final withProductId = kMovementAdjustsStock
+        ? m.items.where((i) => i.productId.isNotEmpty).toList()
+        : <MovementItem>[]; // stock link off — nothing to adjust
     if (withProductId.isNotEmpty && (m.isCheckedOut ^ m.isCheckedIn)) {
       final reverseIsAdd = m.isCheckedOut && !m.isCheckedIn; // was taken out -> give back
       final prodSnaps = await Future.wait(

@@ -5,9 +5,11 @@ import 'package:intl/intl.dart';
 import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/constants/new_product_categories.dart';
 import 'package:cda_inventory/services/new_product_service.dart';
+import 'package:cda_inventory/services/new_product_category_service.dart';
 import 'package:cda_inventory/services/pdf_export_service.dart';
 import 'add_edit_new_product_screen.dart';
 import 'new_product_detail_screen.dart';
+import 'new_product_category_screen.dart';
 import 'package:cda_inventory/screens/bulk_import/bulk_import_screen.dart';
 import 'products_history_screen.dart';
 
@@ -66,6 +68,9 @@ class _NewProductListScreenState extends State<NewProductListScreen>
   List<NewProduct>? _products;
   String? _loadError;
 
+  // Live category names from the Category page (Firestore).
+  List<String> _categoryNames = const [];
+
   // null = show both groups; 'website' = List of Products in Website only;
   // 'availability' = Product Availability Branches only.
   String? _groupFilter;
@@ -91,10 +96,61 @@ class _NewProductListScreenState extends State<NewProductListScreen>
   Future<void> _loadProducts() async {
     try {
       final list = await NewProductService.getNewProducts(forceRefresh: true);
-      if (mounted) setState(() => _products = list);
+      List<String> cats = _categoryNames;
+      try {
+        cats = await NewProductCategoryService.getCategoryNames(forceRefresh: true);
+      } catch (_) {
+        // Category list failing must not block the product list.
+      }
+      if (mounted) {
+        setState(() {
+          _products = list;
+          _categoryNames = cats;
+          // Selected chip's category was deleted/renamed -> reset.
+          if (_categoryFilter != 'All' &&
+              _categoryFilter != NewProductCategories.none &&
+              NewProductCategoryService.canonicalName(_categoryFilter, cats) == null) {
+            _categoryFilter = 'All';
+          }
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => _loadError = e.toString());
     }
+  }
+
+  void _openHistory() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: const RouteSettings(name: 'Products History'),
+        builder: (_) => const ProductsHistoryScreen(),
+      ),
+    );
+  }
+
+  Future<void> _openCategories() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: const RouteSettings(name: 'New Product Categories'),
+        builder: (_) => NewProductCategoryScreen(
+          initialCategory: (_categoryFilter == 'All' ||
+              _categoryFilter == NewProductCategories.none)
+              ? null
+              : _categoryFilter,
+        ),
+      ),
+    );
+    _loadProducts();
+  }
+
+  bool _inCategory(NewProduct p, String cat) {
+    if (cat == 'All') return true;
+    if (cat == NewProductCategories.none) {
+      return NewProductCategoryService.isUncategorized(p.category, _categoryNames);
+    }
+    return NewProductCategoryService.matches(p.category, cat);
   }
 
   @override
@@ -116,7 +172,13 @@ class _NewProductListScreenState extends State<NewProductListScreen>
 
   // ── Derived filter option lists ──────────────────────────────────────
   List<String> _categoryOptions(List<NewProduct> all) {
-    return ['All', ...NewProductOptions.categories];
+    final hasNone = all.any((p) =>
+        NewProductCategoryService.isUncategorized(p.category, _categoryNames));
+    return [
+      'All',
+      ..._categoryNames,
+      if (hasNone) NewProductCategories.none,
+    ];
   }
 
   List<String> _vendorOptions(List<NewProduct> all) {
@@ -131,9 +193,7 @@ class _NewProductListScreenState extends State<NewProductListScreen>
   List<NewProduct> _filterList(List<NewProduct> all, {bool applyGroup = true}) {
     return all.where((p) {
       final matchBranch = _branchFilter == 'All' || p.branch == _branchFilter;
-      final matchCategory =
-          _categoryFilter == 'All' ||
-              NewProductCategories.normalize(p.category) == _categoryFilter;
+      final matchCategory = _inCategory(p, _categoryFilter);
       final matchVendor =
           _vendorFilter == 'All' || p.vendorName == _vendorFilter;
       final matchStock = _stockFilter == 'All' ||
@@ -142,7 +202,6 @@ class _NewProductListScreenState extends State<NewProductListScreen>
       final matchSearch = q.isEmpty ||
           p.productName.toLowerCase().contains(q) ||
           p.vendorName.toLowerCase().contains(q) ||
-          NewProductCategories.normalize(p.category).toLowerCase().contains(q) ||
           p.category.toLowerCase().contains(q) ||
           p.brand.toLowerCase().contains(q) ||
           p.productCode.toLowerCase().contains(q);
@@ -590,18 +649,34 @@ class _NewProductListScreenState extends State<NewProductListScreen>
             ),
           ]
               : [
-            TextButton.icon(
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                  settings: const RouteSettings(name: 'Products History'),
-                  builder: (_) => const ProductsHistoryScreen(),
-                ),
+            // Wide screen: buttons with text. Phone: icons only (no overflow).
+            if (MediaQuery.of(context).size.width >= 760) ...[
+              TextButton.icon(
+                style: TextButton.styleFrom(foregroundColor: Colors.white),
+                onPressed: _openHistory,
+                icon: const Icon(Icons.manage_history_rounded),
+                label: const Text('Products History',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
               ),
-              style: TextButton.styleFrom(foregroundColor: Colors.white),
-              icon: const Icon(Icons.manage_history_rounded),
-              label: const Text('Products History', style: TextStyle(fontWeight: FontWeight.w700)),
-            ),
+              TextButton.icon(
+                style: TextButton.styleFrom(foregroundColor: Colors.white),
+                onPressed: _openCategories,
+                icon: const Icon(Icons.category_rounded, size: 20),
+                label: const Text('Category',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+              ),
+            ] else ...[
+              IconButton(
+                icon: const Icon(Icons.manage_history_rounded),
+                tooltip: 'Products History',
+                onPressed: _openHistory,
+              ),
+              IconButton(
+                icon: const Icon(Icons.category_rounded),
+                tooltip: 'Category',
+                onPressed: _openCategories,
+              ),
+            ],
             IconButton(
               icon: const Icon(Icons.checklist_rounded),
               tooltip: 'Select to delete',
@@ -1045,11 +1120,20 @@ class _NewProductListScreenState extends State<NewProductListScreen>
         ? all
         : all.where((p) => p.branch == _branchFilter).toList();
     final counts = <String, int>{};
+    var noneCount = 0;
     for (final p in scoped) {
-      final c = NewProductCategories.normalize(p.category);
-      counts[c] = (counts[c] ?? 0) + 1;
+      if (NewProductCategoryService.isUncategorized(p.category, _categoryNames)) {
+        noneCount++;
+      } else {
+        final k = NewProductCategoryService.key(p.category);
+        counts[k] = (counts[k] ?? 0) + 1;
+      }
     }
-    final cats = ['All', ...NewProductOptions.categories];
+    final cats = [
+      'All',
+      ..._categoryNames,
+      if (noneCount > 0) NewProductCategories.none,
+    ];
 
     return SizedBox(
       height: 40,
@@ -1060,7 +1144,11 @@ class _NewProductListScreenState extends State<NewProductListScreen>
           final cat = cats[i];
           final selected = _categoryFilter == cat;
           final color = NewProductCategories.colorOf(cat);
-          final count = cat == 'All' ? scoped.length : (counts[cat] ?? 0);
+          final count = cat == 'All'
+              ? scoped.length
+              : cat == NewProductCategories.none
+              ? noneCount
+              : (counts[NewProductCategoryService.key(cat)] ?? 0);
           return GestureDetector(
             onTap: () => setState(() =>
             _categoryFilter = (selected && cat != 'All') ? 'All' : cat),
@@ -1651,7 +1739,10 @@ class _NewProductCard extends StatelessWidget {
                                 highlight: true,
                                 highlightColor: _stockColor(stockStatus)),
                             _InfoPill(
-                                icon: Icons.category_rounded, text: product.category),
+                                icon: Icons.category_rounded,
+                                text: product.category.trim().isEmpty
+                                    ? 'No Category'
+                                    : product.category),
                             if (product.salePrice > 0)
                               _InfoPill(
                                   icon: Icons.sell_rounded,

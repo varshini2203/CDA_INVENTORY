@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import 'package:cda_inventory/constants/payment_accounts.dart';
 import 'package:cda_inventory/models/invoice.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
 import 'package:cda_inventory/constants/signature_data.dart';
@@ -32,17 +33,10 @@ class InvoicePdfService {
   static const _skyDeep   = PdfColor.fromInt(0xFF0F4C81);
   static const _skyText   = PdfColor.fromInt(0xFF4A6B8A);
 
-  static const _companyName        = 'SKYLYNK';
-  static const _companyAddressLine = 'No 63 West Karikalan Street, Adambakkam , Chennai';
   static const _companyPhone       = '9566145003';
   static const _companyEmail       = 'Info@chennaidroneacademy.com';
-  static const _companyGstin       = '33FISPK9632P1Z9';
   static const _companyState       = '33-Tamil Nadu';
 
-  static const _bankName            = 'INDIAN BANK, NANDHIVARAM';
-  static const _bankAccountNo       = '7192409057';
-  static const _bankIfsc            = 'IDIB000N144';
-  static const _bankAccountHolder   = 'INDIAN BANK';
 
   static Uint8List? _cachedLogo;
   static Uint8List? _cachedSkylynkLogo;
@@ -192,6 +186,13 @@ class InvoicePdfService {
     final party = inv.customer?.name ?? inv.vendorName;
     final status = inv.effectiveStatus;
     final hasBank = (inv.bankDetails ?? '').trim().isNotEmpty;
+    // Cash invoices show no bank details box.
+    final showBank = paymentModeShowsBank(inv.paymentMode);
+    // Seller + bank follow the invoice's Payment Mode
+    // (Axis -> Skylynk Unmanned Systems Pvt Ltd, Indian Bank / HDFC ->
+    // Skylynk proprietor). See constants/payment_accounts.dart.
+    final acc = paymentAccountFor(inv.paymentMode);
+    final longName = acc.companyName.length > 14;
 
     pw.Widget cap(String t) => pw.Text(t,
         style: pw.TextStyle(
@@ -256,16 +257,16 @@ class InvoicePdfService {
                     child: pw.Column(
                       crossAxisAlignment: pw.CrossAxisAlignment.start,
                       children: [
-                        pw.Text(_companyName,
+                        pw.Text(longName ? acc.companyName : acc.companyName.toUpperCase(),
                             style: pw.TextStyle(
                                 color: PdfColors.white,
-                                fontSize: 22,
+                                fontSize: longName ? 15 : 22,
                                 fontWeight: pw.FontWeight.bold,
-                                letterSpacing: 2)),
+                                letterSpacing: longName ? 0.5 : 2)),
                         pw.SizedBox(height: 4),
-                        body(_companyAddressLine, size: 9, color: _onNavy),
+                        body(acc.companyAddress, size: 9, color: _onNavy),
                         body('Phone: $_companyPhone  |  $_companyEmail', size: 9, color: _onNavy),
-                        body('GSTIN: $_companyGstin', size: 9, color: _onNavy),
+                        body('GSTIN: ${acc.gstin}', size: 9, color: _onNavy),
                       ],
                     ),
                   ),
@@ -499,7 +500,9 @@ class InvoicePdfService {
                       children: [
                         pw.Expanded(
                           flex: 5,
-                          child: pw.Container(
+                          child: !showBank
+                              ? pw.SizedBox()
+                              : pw.Container(
                             padding: const pw.EdgeInsets.fromLTRB(12, 10, 12, 10),
                             decoration: const pw.BoxDecoration(
                               color: _skyBg,
@@ -515,10 +518,7 @@ class InvoicePdfService {
                                 if (hasBank)
                                   body(inv.bankDetails!.trim())
                                 else ...[
-                                  body('Bank Name : $_bankName'),
-                                  body('Account No. : $_bankAccountNo'),
-                                  body('IFSC code : $_bankIfsc'),
-                                  body("Account holder's name : $_bankAccountHolder"),
+                                  body(acc.bankDetailsText),
                                 ],
                               ],
                             ),
@@ -530,7 +530,7 @@ class InvoicePdfService {
                           child: pw.Column(
                             crossAxisAlignment: pw.CrossAxisAlignment.end,
                             children: [
-                              body('For $_companyName', bold: true),
+                              body('For ${acc.companyName}', bold: true),
                               pw.Container(
                                 width: 150,
                                 height: 44,

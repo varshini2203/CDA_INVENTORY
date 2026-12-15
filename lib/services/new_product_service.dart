@@ -166,8 +166,13 @@ class NewProductService {
         // GST rate that was already saved; use Edit to switch a product back.
         final newGstRate = product.gstRate > 0 ? product.gstRate : existing.gstRate;
 
+        // New units bring their own serials -> add them (no duplicates).
+        final newSerials = parseSerialList(
+            [...existing.serialNumbers, ...product.serialNumbers]);
+
         await existingDoc.reference.update({
           'quantity': newQuantity,
+          'serialNumbers': newSerials,
           'availableQuantityForSale': newAvailable,
           'gstRate': newGstRate,
           'gstType': newGstRate > 0 ? 'With GST' : 'Without GST',
@@ -178,6 +183,7 @@ class NewProductService {
           quantity: newQuantity,
           availableQuantityForSale: newAvailable,
           gstRate: newGstRate,
+          serialNumbers: newSerials,
           updatedAt: DateTime.now(),
         );
 

@@ -1,7 +1,9 @@
 // lib/screens/transactions/all_transactions_screen.dart
 //
-// ALL TRANSACTIONS -- one combined, Vyapar-style list of every Sale Invoice
-// and every Purchase bill, newest first, with totals on top.
+// ALL TRANSACTIONS -- one combined, Vyapar-style list of every Sale Invoice,
+// every Purchase bill and every Estimate / Quotation, newest first, with
+// totals on top. Estimates are quotes, not money: they get their own total
+// and never change Total Sales / Sales - Purchases.
 //
 // READ-ONLY on top of the existing modules: it only reads from
 // InvoiceService / PurchaseService (same caches the Sale Invoices and
@@ -13,7 +15,7 @@
 // included). Presets (Today / This Month ...) fill the boxes too. ✕ clears.
 //
 // Access: Sale rows need the 'invoices' module, Purchase rows need the
-// 'purchases' module (same rule as the Sale Invoices / Purchases menu), so
+// 'purchases' module, Estimate rows need the 'sales' module (same rule as the Sale Invoices / Purchases menu), so
 // an employee never sees data they could not open elsewhere.
 
 import 'package:flutter/material.dart';
@@ -21,14 +23,21 @@ import 'package:provider/provider.dart';
 
 import 'package:cda_inventory/models/invoice.dart';
 import 'package:cda_inventory/models/purchase.dart';
+import 'package:cda_inventory/models/estimate.dart';
 import 'package:cda_inventory/services/invoice_service.dart';
 import 'package:cda_inventory/services/purchase_service.dart';
+import 'package:cda_inventory/services/estimate_service.dart';
+import 'package:cda_inventory/services/transaction_report_service.dart';
+import 'package:cda_inventory/services/excel_export_service.dart';
+import 'package:cda_inventory/services/pdf_export_service.dart';
+import 'package:cda_inventory/widgets/common/light_date_picker.dart';
 import 'package:cda_inventory/core/access/access_scope.dart';
 import 'package:cda_inventory/core/access/restricted_modules.dart';
 import 'package:cda_inventory/screens/invoices/invoice_view_screen.dart';
 import 'package:cda_inventory/screens/purchases/add_purchase_screen.dart';
+import 'package:cda_inventory/screens/estimates/add_estimate_screen.dart';
 
-enum _TxnType { sale, purchase }
+enum _TxnType { sale, purchase, estimate }
 
 enum _Range { all, today, thisMonth, lastMonth, thisYear, custom }
 
@@ -44,7 +53,7 @@ class _Txn {
   final double total;
   final double? received; // sales only
   final double? balance; // sales only
-  final Object source; // Invoice or Purchase
+  final Object source; // Invoice, Purchase or Estimate
 
   const _Txn({
     required this.type,
@@ -76,8 +85,10 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
   static const Color _orange = Color(0xFFF57C00);
   static const Color _red = Color(0xFFE53935);
   static const Color _surface = Color(0xFFF0F4F8);
+  static const Color _purple = Color(0xFF7B4FD6);
 
   final InvoiceService _invoiceService = InvoiceService();
+  final EstimateService _estimateService = EstimateService();
   final TextEditingController _searchCtrl = TextEditingController();
 
   List<_Txn> _all = [];
@@ -86,11 +97,13 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
 
   bool _canSales = false;
   bool _canPurchases = false;
+  bool _canEstimates = false;
 
   _TxnType? _typeFilter; // null = All
   _Range _range = _Range.all;
   DateTimeRange? _custom;
   String _query = '';
+  bool _exporting = false;
 
   @override
   void initState() {
@@ -111,6 +124,7 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
     final access = context.read<CurrentAccess>();
     _canSales = access.canAccessModule(RestrictedModules.invoices);
     _canPurchases = access.canAccessModule(RestrictedModules.purchases);
+    _canEstimates = access.canAccessModule(RestrictedModules.sales);
 
     setState(() {
       _loading = true;
@@ -121,8 +135,9 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
       final results = await Future.wait<List<_Txn>>([
         _canSales ? _loadSales(force) : Future.value(<_Txn>[]),
         _canPurchases ? _loadPurchases(force) : Future.value(<_Txn>[]),
+        _canEstimates ? _loadEstimates(force) : Future.value(<_Txn>[]),
       ]);
-      final all = <_Txn>[...results[0], ...results[1]];
+      final all = <_Txn>[...results[0], ...results[1], ...results[2]];
       all.sort((a, b) {
         final da = a.date, db = b.date;
         if (da == null && db == null) return 0;
@@ -152,6 +167,34 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
   Future<List<_Txn>> _loadPurchases(bool force) async {
     final list = await PurchaseService.getAllPurchases(forceRefresh: force);
     return list.map(_fromPurchase).toList();
+  }
+
+  Future<List<_Txn>> _loadEstimates(bool force) async {
+    final list = await _estimateService.fetchEstimates(forceRefresh: force);
+    return list.map(_fromEstimate).toList();
+  }
+
+  _Txn _fromEstimate(Estimate e) {
+    final cust = e.customer?.name.trim() ?? '';
+    final party = cust.isNotEmpty
+        ? cust
+        : (e.partyName.trim().isNotEmpty ? e.partyName.trim() : 'Walk-in');
+    final items = e.lineItems.isEmpty
+        ? ''
+        : e.lineItems.length == 1
+        ? e.lineItems.first.description
+        : '${e.lineItems.length} items';
+    return _Txn(
+      type: _TxnType.estimate,
+      ref: e.referenceNo,
+      party: party,
+      items: items,
+      payMode: '',
+      status: e.effectiveStatus,
+      date: _parseDate(e.estimateDate) ?? e.addedAt,
+      total: e.displayAmount,
+      source: e,
+    );
   }
 
   _Txn _fromInvoice(Invoice i) {
@@ -387,8 +430,118 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
           builder: (_) => AddPurchaseScreen(purchaseToEdit: src),
         ),
       );
+    } else if (src is Estimate) {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          settings: const RouteSettings(name: 'Edit Estimate'),
+          builder: (_) => AddEstimateScreen(estimateToEdit: src),
+        ),
+      );
     }
     if (mounted) _load(force: true);
+  }
+
+  // ── Export: Sales / Purchase / Estimate report, From - To, PDF / Excel ─
+  Future<void> _openExport() async {
+    final types = <TxnReportType>[
+      if (_canSales) TxnReportType.sales,
+      if (_canPurchases) TxnReportType.purchase,
+      if (_canEstimates) TxnReportType.estimate,
+    ];
+    if (types.isEmpty) return;
+
+    TxnReportType initial = types.first;
+    if (_typeFilter == _TxnType.purchase && types.contains(TxnReportType.purchase)) {
+      initial = TxnReportType.purchase;
+    } else if (_typeFilter == _TxnType.estimate &&
+        types.contains(TxnReportType.estimate)) {
+      initial = TxnReportType.estimate;
+    }
+
+    final req = await showDialog<_ExportRequest>(
+      context: context,
+      builder: (_) => _ExportDialog(types: types, initialType: initial),
+    );
+    if (req == null || !mounted) return;
+    await _runExport(req);
+  }
+
+  Future<void> _runExport(_ExportRequest req) async {
+    final from = DateTime(req.from.year, req.from.month, req.from.day);
+    final toExcl = DateTime(req.to.year, req.to.month, req.to.day)
+        .add(const Duration(days: 1));
+    final wanted = switch (req.type) {
+      TxnReportType.sales => _TxnType.sale,
+      TxnReportType.purchase => _TxnType.purchase,
+      TxnReportType.estimate => _TxnType.estimate,
+    };
+    final picked = _all.where((t) {
+      if (t.type != wanted) return false;
+      final d = t.date;
+      if (d == null) return false;
+      final day = DateTime(d.year, d.month, d.day);
+      return !day.isBefore(from) && day.isBefore(toExcl);
+    }).toList();
+
+    if (picked.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(
+            'No ${req.type.label.toLowerCase()} records from ${_fmtDate(req.from)} to ${_fmtDate(req.to)}'),
+        backgroundColor: _orange,
+        behavior: SnackBarBehavior.floating,
+      ));
+      return;
+    }
+
+    setState(() => _exporting = true);
+    try {
+      final TxnReport report;
+      switch (req.type) {
+        case TxnReportType.sales:
+          report = TransactionReportService.buildSales(
+              picked.map((t) => t.source as Invoice).toList(), req.from, req.to);
+          break;
+        case TxnReportType.purchase:
+          report = TransactionReportService.buildPurchase(
+              picked.map((t) => t.source as Purchase).toList(), req.from, req.to);
+          break;
+        case TxnReportType.estimate:
+          report = TransactionReportService.buildEstimate(
+              picked.map((t) => t.source as Estimate).toList(), req.from, req.to);
+          break;
+      }
+
+      if (req.pdf) {
+        final bytes = await TransactionReportService.toPdf(report);
+        await PdfExportService.download(
+            bytes,
+            TransactionReportService.fileName(
+                req.type, req.from, req.to, 'pdf'));
+      } else {
+        final bytes = TransactionReportService.toExcel(report);
+        await ExcelExportService.download(
+            bytes,
+            TransactionReportService.fileName(
+                req.type, req.from, req.to, 'xlsx'));
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(
+            '${report.title} (${report.count} records) exported as ${req.pdf ? 'PDF' : 'Excel'}'),
+        backgroundColor: _green,
+        behavior: SnackBarBehavior.floating,
+      ));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Export failed: $e'),
+        backgroundColor: _red,
+        behavior: SnackBarBehavior.floating,
+      ));
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
   }
 
   // ── Formatting ──────────────────────────────────────────────────────────
@@ -451,6 +604,19 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
         iconTheme: const IconThemeData(color: Colors.white),
         elevation: 0,
         actions: [
+          TextButton.icon(
+            style: TextButton.styleFrom(foregroundColor: Colors.white),
+            onPressed: _loading || _exporting ? null : _openExport,
+            icon: _exporting
+                ? const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(
+                    strokeWidth: 2, color: Colors.white))
+                : const Icon(Icons.file_download_outlined, size: 20),
+            label: const Text('Export',
+                style: TextStyle(fontWeight: FontWeight.w700)),
+          ),
           IconButton(
             tooltip: 'Refresh',
             onPressed: _loading ? null : () => _load(force: true),
@@ -494,12 +660,12 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
         ),
       );
     }
-    if (!_canSales && !_canPurchases) {
+    if (!_canSales && !_canPurchases && !_canEstimates) {
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(24),
           child: Text(
-              'You do not have access to Sales or Purchases. Please contact your admin.',
+              'You do not have access to Sales, Purchases or Estimates. Please contact your admin.',
               textAlign: TextAlign.center),
         ),
       );
@@ -524,24 +690,38 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
 
   // ── Header: totals + filters ────────────────────────────────────────────
   Widget _header(List<_Txn> rows) {
-    double sales = 0, purchases = 0, receivable = 0;
+    double sales = 0, purchases = 0, receivable = 0, estimates = 0;
     for (final t in rows) {
-      if (t.type == _TxnType.sale) {
-        sales += t.total;
-        receivable += t.balance ?? 0;
-      } else {
-        purchases += t.total;
+      switch (t.type) {
+        case _TxnType.sale:
+          sales += t.total;
+          receivable += t.balance ?? 0;
+          break;
+        case _TxnType.purchase:
+          purchases += t.total;
+          break;
+        case _TxnType.estimate:
+          estimates += t.total;
+          break;
       }
     }
 
     final saleCount = _all.where((t) => t.type == _TxnType.sale).length;
     final purchaseCount = _all.where((t) => t.type == _TxnType.purchase).length;
+    final estimateCount = _all.where((t) => t.type == _TxnType.estimate).length;
+    final tileCount = (_canSales ? 2 : 0) +
+        (_canPurchases ? 1 : 0) +
+        (_canSales && _canPurchases ? 1 : 0) +
+        (_canEstimates ? 1 : 0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         LayoutBuilder(builder: (context, c) {
-          final perRow = c.maxWidth >= 720 ? 4 : 2;
+          final maxPerRow = c.maxWidth >= 900 ? 5 : (c.maxWidth >= 720 ? 4 : 2);
+          final perRow = tileCount == 0
+              ? 1
+              : (tileCount < maxPerRow ? tileCount : maxPerRow);
           const gap = 10.0;
           final w = (c.maxWidth - gap * (perRow - 1)) / perRow;
           Widget tile(String label, double value, Color color, IconData icon) {
@@ -607,6 +787,9 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
               if (_canSales)
                 tile('To Receive (Sales)', receivable, _red,
                     Icons.account_balance_wallet_rounded),
+              if (_canEstimates)
+                tile('Total Estimates', estimates, _purple,
+                    Icons.request_quote_rounded),
             ],
           );
         }),
@@ -617,7 +800,7 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
           onChanged: (v) => setState(() => _query = v),
           style: const TextStyle(color: Colors.black87),
           decoration: InputDecoration(
-            hintText: 'Search party, bill no, item, payment mode',
+            hintText: 'Search party, bill / estimate no, item, payment mode',
             hintStyle: TextStyle(color: Colors.grey.shade600),
             prefixIcon: const Icon(Icons.search_rounded),
             suffixIcon: _query.isEmpty
@@ -652,6 +835,8 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
             if (_canSales) _typeChip('Sale ($saleCount)', _TxnType.sale),
             if (_canPurchases)
               _typeChip('Purchase ($purchaseCount)', _TxnType.purchase),
+            if (_canEstimates)
+              _typeChip('Estimate ($estimateCount)', _TxnType.estimate),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
@@ -745,7 +930,8 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
   // ── One transaction row ─────────────────────────────────────────────────
   Widget _row(_Txn t) {
     final isSale = t.type == _TxnType.sale;
-    final color = isSale ? _green : _orange;
+    final isEstimate = t.type == _TxnType.estimate;
+    final color = isSale ? _green : (isEstimate ? _purple : _orange);
     final balance = t.balance ?? 0;
 
     Widget pill(String text, Color c) => Container(
@@ -787,7 +973,11 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
                         runSpacing: 4,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          pill(isSale ? 'SALE' : 'PURCHASE', color),
+                          pill(
+                              isSale
+                                  ? 'SALE'
+                                  : (isEstimate ? 'ESTIMATE' : 'PURCHASE'),
+                              color),
                           Text(t.ref.isEmpty ? '--' : '#${t.ref}',
                               style: const TextStyle(
                                   fontSize: 13,
@@ -827,6 +1017,12 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
                                 t.status == 'Paid'
                                     ? _green
                                     : (t.status == 'Overdue' ? _red : _orange)),
+                          if (isEstimate && t.status.isNotEmpty)
+                            pill(
+                                t.status.toUpperCase(),
+                                t.status == 'Converted'
+                                    ? _green
+                                    : (t.status == 'Expired' ? _red : _blue)),
                         ],
                       ),
                     ],
@@ -859,6 +1055,266 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  EXPORT DIALOG — report type, From / To dates, PDF or Excel
+// ═══════════════════════════════════════════════════════════════════════════
+
+class _ExportRequest {
+  final TxnReportType type;
+  final DateTime from;
+  final DateTime to;
+  final bool pdf;
+  const _ExportRequest(this.type, this.from, this.to, this.pdf);
+}
+
+class _ExportDialog extends StatefulWidget {
+  const _ExportDialog({required this.types, required this.initialType});
+  final List<TxnReportType> types;
+  final TxnReportType initialType;
+
+  @override
+  State<_ExportDialog> createState() => _ExportDialogState();
+}
+
+class _ExportDialogState extends State<_ExportDialog> {
+  static const Color _navy = Color(0xFF0A1628);
+  static const Color _green = Color(0xFF00A884);
+
+  late TxnReportType _type;
+  late DateTime _from;
+  late DateTime _to;
+  bool _pdf = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _type = widget.initialType;
+    final now = DateTime.now();
+    _from = DateTime(now.year, now.month, 1); // default: this month
+    _to = DateTime(now.year, now.month, now.day);
+  }
+
+  Future<void> _pick(bool isFrom) async {
+    final picked = await showLightDatePicker(
+      context: context,
+      initialDate: isFrom ? _from : _to,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(DateTime.now().year + 1, 12, 31),
+      helpText: isFrom ? 'From date' : 'To date',
+    );
+    if (picked == null) return;
+    setState(() {
+      if (isFrom) {
+        _from = picked;
+      } else {
+        _to = picked;
+      }
+      _error = null;
+    });
+  }
+
+  void _quick(String key) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    setState(() {
+      _error = null;
+      switch (key) {
+        case 'today':
+          _from = today;
+          _to = today;
+          break;
+        case 'thisMonth':
+          _from = DateTime(now.year, now.month, 1);
+          _to = today;
+          break;
+        case 'lastMonth':
+          _from = DateTime(now.year, now.month - 1, 1);
+          _to = DateTime(now.year, now.month, 0);
+          break;
+        case 'thisYear':
+          _from = DateTime(now.year, 1, 1);
+          _to = today;
+          break;
+        case 'fy':
+        // Indian financial year: 1 Apr - 31 Mar
+          final startYear = now.month >= 4 ? now.year : now.year - 1;
+          _from = DateTime(startYear, 4, 1);
+          _to = today;
+          break;
+      }
+    });
+  }
+
+  void _submit() {
+    if (_from.isAfter(_to)) {
+      setState(() => _error = 'From date must be on or before To date');
+      return;
+    }
+    Navigator.pop(context, _ExportRequest(_type, _from, _to, _pdf));
+  }
+
+  Widget _dateBox(String label, DateTime d, bool isFrom) {
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => _pick(isFrom),
+        child: InputDecorator(
+          decoration: InputDecoration(
+            labelText: label,
+            labelStyle: TextStyle(color: Colors.grey.shade700),
+            prefixIcon: const Icon(Icons.calendar_today_rounded, size: 18, color: _green),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            isDense: true,
+          ),
+          child: Text(formatDmy(d),
+              style: const TextStyle(
+                  color: Colors.black87, fontSize: 14, fontWeight: FontWeight.w600)),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Widget quick(String label, String key) => ActionChip(
+      label: Text(label, style: const TextStyle(fontSize: 12, color: _navy)),
+      backgroundColor: Colors.grey.shade100,
+      side: BorderSide(color: Colors.grey.shade300),
+      onPressed: () => _quick(key),
+    );
+
+    Widget formatTile(bool pdf, IconData icon, String label, Color color) {
+      final sel = _pdf == pdf;
+      return Expanded(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => setState(() => _pdf = pdf),
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            decoration: BoxDecoration(
+              color: sel ? color.withValues(alpha: 0.10) : Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: sel ? color : Colors.grey.shade300, width: sel ? 2 : 1),
+            ),
+            child: Column(
+              children: [
+                Icon(icon, color: color, size: 26),
+                const SizedBox(height: 4),
+                Text(label,
+                    style: TextStyle(
+                        color: sel ? color : Colors.black87,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13)),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return AlertDialog(
+      backgroundColor: Colors.white,
+      surfaceTintColor: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      title: const Row(
+        children: [
+          Icon(Icons.file_download_outlined, color: _navy),
+          SizedBox(width: 8),
+          Text('Export Report',
+              style: TextStyle(color: _navy, fontSize: 18, fontWeight: FontWeight.w800)),
+        ],
+      ),
+      content: SizedBox(
+        width: 460,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Report',
+                  style: TextStyle(color: _navy, fontWeight: FontWeight.w700, fontSize: 13)),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final t in widget.types)
+                    ChoiceChip(
+                      label: Text('${t.label} Report',
+                          style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              color: _type == t ? Colors.white : Colors.black87)),
+                      selected: _type == t,
+                      selectedColor: _navy,
+                      backgroundColor: Colors.white,
+                      showCheckmark: false,
+                      onSelected: (_) => setState(() => _type = t),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              const Text('Date range',
+                  style: TextStyle(color: _navy, fontWeight: FontWeight.w700, fontSize: 13)),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  _dateBox('From', _from, true),
+                  const SizedBox(width: 10),
+                  _dateBox('To', _to, false),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  quick('Today', 'today'),
+                  quick('This Month', 'thisMonth'),
+                  quick('Last Month', 'lastMonth'),
+                  quick('This Year', 'thisYear'),
+                  quick('This FY (Apr-Mar)', 'fy'),
+                ],
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_error!,
+                      style: TextStyle(color: Colors.red.shade700, fontSize: 12.5)),
+                ),
+              const SizedBox(height: 16),
+              const Text('Format',
+                  style: TextStyle(color: _navy, fontWeight: FontWeight.w700, fontSize: 13)),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  formatTile(true, Icons.picture_as_pdf_rounded, 'PDF', const Color(0xFFD62839)),
+                  const SizedBox(width: 10),
+                  formatTile(false, Icons.table_chart_rounded, 'Excel', const Color(0xFF1D7044)),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text('Includes summary, bill-wise list and item-wise list with serial numbers.',
+                  style: TextStyle(color: Colors.grey.shade600, fontSize: 12)),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: _green,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: _submit,
+          icon: const Icon(Icons.download_rounded, size: 18),
+          label: Text('Export ${_pdf ? 'PDF' : 'Excel'}'),
+        ),
+      ],
     );
   }
 }

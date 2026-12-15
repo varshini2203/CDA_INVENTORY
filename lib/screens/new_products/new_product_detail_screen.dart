@@ -196,7 +196,7 @@ class _NewProductDetailScreenState extends State<NewProductDetailScreen> {
                 _card([
                   _row('Product Name', _product.productName),
                   _row('Product Code', _product.productCode),
-                  _row('Category', _product.category),
+                  _row('Category', _product.category.trim().isEmpty ? 'No Category' : _product.category),
                   _row('Brand', _product.brand),
                   _row('Model Number', _product.modelNumber),
                   _row('Description', _product.description, isLast: true),
@@ -213,6 +213,9 @@ class _NewProductDetailScreenState extends State<NewProductDetailScreen> {
                           ? '₹${_product.purchaseCost.toStringAsFixed(2)}'
                           : '—'),
                   _row('Quantity', '${_product.quantity}'),
+                  _row(
+                      'Serial Numbers (${_product.serialNumbers.length}/${_product.quantity})',
+                      _product.serialNumbers.join(', ')),
                   _row('Unit', _product.unit, isLast: true),
                 ]),
                 const SizedBox(height: 16),
@@ -364,7 +367,8 @@ class _NewProductDetailScreenState extends State<NewProductDetailScreen> {
               _headerPill(Icons.storefront_rounded,
                   _product.vendorName.isEmpty ? 'No vendor' : _product.vendorName),
               _headerPill(Icons.layers_rounded, 'Qty: ${_product.quantity}'),
-              _headerPill(Icons.category_rounded, _product.category),
+              _headerPill(Icons.category_rounded,
+                  _product.category.trim().isEmpty ? 'No Category' : _product.category),
             ],
           ),
         ],

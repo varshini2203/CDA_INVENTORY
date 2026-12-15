@@ -13,6 +13,9 @@
 //                            from the snapshot saved with the sale record).
 //  History button         -> reads `new_product_sales` (name, qty, customer,
 //                            invoice, date + time).
+//  Serial numbers         -> serials picked on the invoice line are removed
+//                            from the product's `serialNumbers`; rollback
+//                            (edit / delete invoice) puts them back.
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cda_inventory/models/new_product.dart';
@@ -98,14 +101,25 @@ class NewProductSaleService {
         final pid = (m['productId'] ?? '').toString();
         final q = (m['quantity'] as num?)?.toInt() ?? 0;
         if (pid.isEmpty || q <= 0) continue;
+        final sold = parseSerialList(m['serialNumbers']);
         final cur = map[pid];
         if (cur != null) {
-          map[pid] = SellableNewProduct(cur.product, cur.remaining + q);
+          map[pid] = SellableNewProduct(
+              cur.product.copyWith(
+                  serialNumbers: parseSerialList(
+                      [...cur.product.serialNumbers, ...sold])),
+              cur.remaining + q);
         } else if (m['productSnapshot'] is Map) {
           // product was removed when it sold out -> rebuild for the list
           final p = NewProduct.fromMap(
               pid, Map<String, dynamic>.from(m['productSnapshot'] as Map));
-          map[pid] = SellableNewProduct(p.copyWith(quantity: q), q);
+          map[pid] = SellableNewProduct(
+              p.copyWith(
+                  quantity: q,
+                  serialNumbers: sold.isNotEmpty
+                      ? sold
+                      : p.serialNumbers.take(q).toList()),
+              q);
         }
       }
     }
@@ -137,6 +151,13 @@ class NewProductSaleService {
       if (sell <= 0) continue;
       final left = p.quantity - sell;
 
+      // Serials sold on this line come off the product's list.
+      final soldSerials = li.serialNumbers.take(sell).toList();
+      final soldLower = soldSerials.map((e) => e.toLowerCase()).toSet();
+      final remainingSerials = p.serialNumbers
+          .where((sn) => !soldLower.contains(sn.toLowerCase()))
+          .toList();
+
       // Snapshot (without the big base64 attachments) so a rollback can
       // re-create the product if it was removed.
       final snapshot = p.toMap()
@@ -152,6 +173,7 @@ class NewProductSaleService {
         await ref.update({
           'quantity': left,
           'availableQuantityForSale': newAvail,
+          'serialNumbers': remainingSerials,
           if (p.stockValue > 0 && p.quantity > 0)
             'stockValue': p.stockValue * left / p.quantity,
           'updatedAt': FieldValue.serverTimestamp(),
@@ -167,6 +189,7 @@ class NewProductSaleService {
         'invoiceNo': invoice.invoiceNo,
         'customerName': invoice.vendorName,
         'soldAt': FieldValue.serverTimestamp(),
+        'serialNumbers': soldSerials,
         'productSnapshot': snapshot,
       });
 
@@ -190,6 +213,7 @@ class NewProductSaleService {
       final pid = (m['productId'] ?? '').toString();
       final q = (m['quantity'] as num?)?.toInt() ?? 0;
       final name = (m['productName'] ?? '').toString();
+      final soldSerials = parseSerialList(m['serialNumbers']);
       String branch = 'CDA Admin';
 
       if (pid.isNotEmpty && q > 0) {
@@ -201,6 +225,8 @@ class NewProductSaleService {
           await ref.update({
             'quantity': p.quantity + q,
             'availableQuantityForSale': p.availableQuantityForSale + q,
+            'serialNumbers':
+            parseSerialList([...p.serialNumbers, ...soldSerials]),
             'updatedAt': FieldValue.serverTimestamp(),
           });
         } else if (m['productSnapshot'] is Map) {
@@ -208,6 +234,10 @@ class NewProductSaleService {
           branch = (data['branch'] ?? branch).toString();
           data['quantity'] = q;
           data['availableQuantityForSale'] = q;
+          // Units coming back = the serials that were sold (if any).
+          data['serialNumbers'] = soldSerials.isNotEmpty
+              ? soldSerials
+              : parseSerialList(data['serialNumbers']).take(q).toList();
           data['createdAt'] = FieldValue.serverTimestamp();
           data['updatedAt'] = FieldValue.serverTimestamp();
           await ref.set(data); // same id -> same product comes back

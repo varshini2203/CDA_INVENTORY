@@ -23,6 +23,8 @@ import 'package:flutter/material.dart';
 import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/services/new_product_service.dart';
 import 'package:cda_inventory/services/current_user_service.dart';
+import 'package:cda_inventory/widgets/products/new_product_category_picker.dart';
+import 'package:cda_inventory/widgets/common/serial_numbers_dialog.dart';
 
 class AddItemDialog extends StatefulWidget {
   const AddItemDialog({super.key});
@@ -51,11 +53,12 @@ class _AddItemDialogState extends State<AddItemDialog> {
   final _code = TextEditingController();
   final _price = TextEditingController();
   final _qty = TextEditingController(text: '1');
+  List<String> _serials = []; // one per unit, optional
   final _desc = TextEditingController();
   final _nameFocus = FocusNode();
 
   // These stay selected after "Save & Add Another".
-  String _category = 'Other';
+  String _category = ''; // '' = not in any category
   String _gstChoice = NewProductGst.dropdownLabelFor(0);
   String _branch = 'CDA Admin';
   bool _listedOnWebsite = false;
@@ -218,6 +221,7 @@ class _AddItemDialogState extends State<AddItemDialog> {
             : NewProductService.stockIn,
         listedOnWebsite: _listedOnWebsite,
         addedBy: user,
+        serialNumbers: _serials.take(qty).toList(),
       );
 
       await NewProductService.addNewProduct(product);
@@ -252,6 +256,7 @@ class _AddItemDialogState extends State<AddItemDialog> {
     _price.clear();
     _desc.clear();
     _qty.text = '1';
+    _serials = [];
     _formKey.currentState?.reset();
     _nameFocus.requestFocus();
   }
@@ -421,11 +426,10 @@ class _AddItemDialogState extends State<AddItemDialog> {
                         ),
                       ),
                     ),
-                    _dropdown(
-                      label: 'Category',
+                    NewProductCategoryPicker(
                       value: _category,
-                      items: NewProductOptions.categories,
-                      onChanged: (v) => setState(() => _category = v!),
+                      onChanged: (v) => setState(() => _category = v),
+                      decoration: _dec('Category'),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -462,6 +466,7 @@ class _AddItemDialogState extends State<AddItemDialog> {
                       style: txt,
                       decoration: _dec('Opening Stock *'),
                       validator: _vQty,
+                      onChanged: (_) => setState(() {}),
                     ),
                     InkWell(
                       borderRadius: BorderRadius.circular(10),
@@ -474,6 +479,18 @@ class _AddItemDialogState extends State<AddItemDialog> {
                         ),
                         child: Text(_fmtDate(_openingDate), style: txt),
                       ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  // One serial per unit (optional)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: SerialNumbersButton(
+                      quantity: int.tryParse(_qty.text.trim()) ?? 1,
+                      serials: _serials,
+                      itemName: _name.text,
+                      label: 'Serial Numbers',
+                      onChanged: (list) => setState(() => _serials = list),
                     ),
                   ),
                   const SizedBox(height: 12),

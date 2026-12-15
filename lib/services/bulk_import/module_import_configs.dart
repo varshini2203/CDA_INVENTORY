@@ -466,7 +466,7 @@ final ModuleImportConfig newProductsImportConfig = ModuleImportConfig(
       productId: '',
       productName: _asText(row, 'productName'),
       productCode: _asText(row, 'productCode'),
-      category: NewProductCategories.normalize(_asText(row, 'category', 'Other')),
+      category: NewProductCategories.normalize(_asText(row, 'category', '')),
       brand: _asText(row, 'brand'),
       modelNumber: _asText(row, 'modelNumber'),
       description: _asText(row, 'description'),
