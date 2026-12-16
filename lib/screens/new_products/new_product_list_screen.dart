@@ -11,6 +11,7 @@ import 'add_edit_new_product_screen.dart';
 import 'new_product_detail_screen.dart';
 import 'new_product_category_screen.dart';
 import 'package:cda_inventory/screens/bulk_import/bulk_import_screen.dart';
+import 'products_history_screen.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  NEW PRODUCT LIST SCREEN  (dashboard + search + filters + sort + view/
@@ -116,6 +117,16 @@ class _NewProductListScreenState extends State<NewProductListScreen>
     } catch (e) {
       if (mounted) setState(() => _loadError = e.toString());
     }
+  }
+
+  void _openHistory() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: const RouteSettings(name: 'Products History'),
+        builder: (_) => const ProductsHistoryScreen(),
+      ),
+    );
   }
 
   Future<void> _openCategories() async {
@@ -638,13 +649,34 @@ class _NewProductListScreenState extends State<NewProductListScreen>
             ),
           ]
               : [
-            TextButton.icon(
-              style: TextButton.styleFrom(foregroundColor: Colors.white),
-              onPressed: _openCategories,
-              icon: const Icon(Icons.category_rounded, size: 20),
-              label: const Text('Category',
-                  style: TextStyle(fontWeight: FontWeight.w700)),
-            ),
+            // Wide screen: buttons with text. Phone: icons only (no overflow).
+            if (MediaQuery.of(context).size.width >= 760) ...[
+              TextButton.icon(
+                style: TextButton.styleFrom(foregroundColor: Colors.white),
+                onPressed: _openHistory,
+                icon: const Icon(Icons.manage_history_rounded),
+                label: const Text('Products History',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+              ),
+              TextButton.icon(
+                style: TextButton.styleFrom(foregroundColor: Colors.white),
+                onPressed: _openCategories,
+                icon: const Icon(Icons.category_rounded, size: 20),
+                label: const Text('Category',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+              ),
+            ] else ...[
+              IconButton(
+                icon: const Icon(Icons.manage_history_rounded),
+                tooltip: 'Products History',
+                onPressed: _openHistory,
+              ),
+              IconButton(
+                icon: const Icon(Icons.category_rounded),
+                tooltip: 'Category',
+                onPressed: _openCategories,
+              ),
+            ],
             IconButton(
               icon: const Icon(Icons.checklist_rounded),
               tooltip: 'Select to delete',

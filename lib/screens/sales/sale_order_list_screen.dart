@@ -1,6 +1,5 @@
 // lib/screens/sales/sale_order_list_screen.dart
 import 'package:flutter/material.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:cda_inventory/models/sale_order.dart';
@@ -8,6 +7,7 @@ import 'package:cda_inventory/services/sale_order_service.dart';
 import 'package:cda_inventory/services/sale_order_pdf_service.dart';
 import 'package:cda_inventory/shared/inventory_ui.dart';
 import 'add_sale_order_screen.dart';
+import 'package:cda_inventory/services/sales_export_service.dart';
 
 class SaleOrderListScreen extends StatefulWidget {
   const SaleOrderListScreen({super.key});
@@ -149,36 +149,56 @@ class _SaleOrderListScreenState extends State<SaleOrderListScreen> with SingleTi
   }
 
   // ── Bulk export — all filtered orders as a single PDF report ───────────
+  // ── Export: real Excel (.xlsx) + PDF report — SalesExportService ─────
+  static const String _exportTitle = 'Sale Orders';
+  static const List<String> _exportHeaders = ['Order No', 'Customer', 'Order Date', 'Delivery Date', 'Status', 'Amount'];
+  List<List<Object?>> get _exportRows => _filtered
+      .map((o) => <Object?>[
+    o.orderNo,
+    o.customer?.name.isNotEmpty == true ? o.customer!.name : 'Walk-in Customer',
+    o.orderDate,
+    o.deliveryDate ?? '-',
+    o.status,
+    o.grandTotal,
+  ])
+      .toList();
+  List<MapEntry<String, String>> get _exportSummary => [MapEntry('Total Orders Value', 'Rs. ${_filtered.fold(0.0, (s, o) => s + o.grandTotal).toStringAsFixed(2)}'), MapEntry('Orders', '${_filtered.length}')];
+
+  Future<void> _exportExcel() async {
+    if (_filtered.isEmpty) {
+      showAppSnack(context, 'Nothing to export', isError: true);
+      return;
+    }
+    try {
+      await SalesExportService.excel(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        sumCols: const {5},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'Excel export failed: $e', isError: true);
+    }
+  }
+
   Future<void> _exportPdf() async {
     if (_filtered.isEmpty) {
       showAppSnack(context, 'Nothing to export', isError: true);
       return;
     }
-    final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          pw.Header(level: 0, text: 'Sale Orders Report'),
-          pw.Table.fromTextArray(
-            headers: ['Order No.', 'Customer', 'Order Date', 'Delivery Date', 'Status', 'Amount'],
-            data: _filtered
-                .map((o) => [
-              o.orderNo,
-              o.customer?.name.isNotEmpty == true ? o.customer!.name : 'Walk-in Customer',
-              o.orderDate,
-              o.deliveryDate ?? '-',
-              o.status,
-              o.grandTotal.toStringAsFixed(2),
-            ])
-                .toList(),
-          ),
-          pw.SizedBox(height: 16),
-          pw.Text('Total Orders Value: Rs. ${_filtered.fold(0.0, (s, o) => s + o.grandTotal).toStringAsFixed(2)}',
-              style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-        ],
-      ),
-    );
-    await Printing.sharePdf(bytes: await doc.save(), filename: 'sale_orders_report.pdf');
+    try {
+      await SalesExportService.pdf(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        moneyCols: const {5},
+        sumCols: const {5},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'PDF export failed: $e', isError: true);
+    }
   }
 
   // ── View full order details ─────────────────────────────────────────────
@@ -398,6 +418,11 @@ class _SaleOrderListScreenState extends State<SaleOrderListScreen> with SingleTi
               ]),
             )),
             const SizedBox(width: 10),
+            IconButton(
+              tooltip: 'Export to Excel',
+              icon: const Icon(Icons.grid_on_rounded, size: 20, color: Color(0xFF1E9E48)),
+              onPressed: _exportExcel,
+            ),
             IconButton(
               tooltip: 'Print / Export PDF',
               icon: const Icon(Icons.print_rounded, size: 20, color: kTextSub),

@@ -3,6 +3,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 class PaymentOut {
   final String? id;
   final String vendorName;
+  final String phone;
+  final String email;
   final double amount;
   final String paymentMode; // one of kPaymentModes (see constants/payment_modes.dart)
   final String referenceNumber;
@@ -16,6 +18,8 @@ class PaymentOut {
   PaymentOut({
     this.id,
     required this.vendorName,
+    this.phone = '',
+    this.email = '',
     required this.amount,
     required this.paymentMode,
     required this.referenceNumber,
@@ -32,6 +36,8 @@ class PaymentOut {
     return PaymentOut(
       id: doc.id,
       vendorName: d['vendor_name']?.toString() ?? '',
+      phone: d['phone']?.toString() ?? '',
+      email: d['email']?.toString() ?? '',
       amount: (d['amount'] as num?)?.toDouble() ?? 0.0,
       paymentMode: d['payment_mode']?.toString() ?? '',
       referenceNumber: d['reference_number']?.toString() ?? '',
@@ -47,6 +53,8 @@ class PaymentOut {
 
   Map<String, dynamic> toFirestore() => {
     'vendor_name': vendorName,
+    'phone': phone,
+    'email': email,
     'amount': amount,
     'payment_mode': paymentMode,
     'reference_number': referenceNumber,

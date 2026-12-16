@@ -17,6 +17,7 @@ import '../../services/current_user_service.dart';
 import '../../constants/drone_service_options.dart';
 import '../../core/access/access_scope.dart';
 import 'add_service_screen.dart';
+import 'service_visit_dialogs.dart';
 
 class DroneServiceDashboardScreen extends StatefulWidget {
   const DroneServiceDashboardScreen({super.key});
@@ -222,6 +223,8 @@ class _DroneServiceDashboardScreenState
           s.serviceType.toLowerCase().contains(_search.toLowerCase()) ||
           s.technician.toLowerCase().contains(_search.toLowerCase()) ||
           (s.customerName ?? '').toLowerCase().contains(_search.toLowerCase()) ||
+          (s.serviceLocation ?? '').toLowerCase().contains(_search.toLowerCase()) ||
+          (s.partsDescription ?? '').toLowerCase().contains(_search.toLowerCase()) ||
           (s.customerPhone ?? '').contains(_search);
       return matchBranch && matchStatus && matchSearch;
     }).toList();
@@ -261,41 +264,65 @@ class _DroneServiceDashboardScreenState
   // OFF = either not yet arrived, or already handed back after service.
   Future<void> _toggleCheckInOut(DroneServiceRecord r) async {
     if (!requireEditAccess(context)) return;
-    if (r.isDroneCheckedOut) {
-      _showSnack('This drone has already been checked out for this service.');
-      return;
-    }
-    final isCheckingIn = !r.isDroneCheckedIn;
-    // Logged-in user's name — never typed manually.
     final currentUserName = await CurrentUserService.getName();
     if (!mounted) return;
 
-    final entry = await showDialog<_CheckInOutEntry>(
-      context: context,
-      builder: (_) => _CheckInOutDialog(
-        record: r,
-        isCheckingIn: isCheckingIn,
+    if (r.isDroneCheckedIn) {
+      // ── Handover (Complete/Handover or Return/Handover) ──
+      final visits = r.effectiveVisits;
+      final entry = await showVisitOutDialog(
+        context,
+        droneName: r.droneName,
         defaultName: currentUserName,
-      ),
-    );
-    if (entry == null) return;
-
-    final result = isCheckingIn
-        ? await _service.checkIn(r, at: entry.time, by: entry.handledBy)
-        : await _service.checkOut(r, at: entry.time, by: entry.handledBy);
-
-    if (!mounted) return;
-    if (result.success) {
-      _showSnack(
-        isCheckingIn
-            ? '${r.droneName} checked IN by ${entry.handledBy}'
-            : '${r.droneName} checked OUT by ${entry.handledBy}',
-        icon: isCheckingIn ? Icons.login_rounded : Icons.logout_rounded,
-        color: isCheckingIn ? kTeal : kGreen,
+        inAt: visits.isNotEmpty ? visits.last.inAt : r.checkedInAt!,
+        initialParts: r.partsDescription,
       );
-      _load(forceRefresh: true);
+      if (entry == null) return;
+      final result = await _service.checkOut(
+        r,
+        at: entry.at,
+        by: entry.by,
+        handoverType: entry.handoverType,
+        parts: entry.parts,
+        note: entry.note,
+      );
+      if (!mounted) return;
+      if (result.success) {
+        _showSnack(
+          '${r.droneName} — ${kHandoverLabels[entry.handoverType]} by ${entry.by}',
+          icon: Icons.logout_rounded,
+          color: kGreen,
+        );
+        _load(forceRefresh: true);
+      } else {
+        _showSnack('Failed: ${result.error}', isError: true);
+      }
     } else {
-      _showSnack('Failed: ${result.error}', isError: true);
+      // ── Check in (first visit OR a new visit of a handed-over drone) ──
+      final entry = await showVisitInDialog(
+        context,
+        droneName: r.droneName,
+        defaultName: currentUserName,
+        initialServiceType: r.serviceType,
+      );
+      if (entry == null) return;
+      final result = await _service.checkIn(
+        r,
+        at: entry.at,
+        by: entry.by,
+        serviceType: entry.serviceType,
+      );
+      if (!mounted) return;
+      if (result.success) {
+        _showSnack(
+          '${r.droneName} checked IN for ${entry.serviceType}',
+          icon: Icons.login_rounded,
+          color: kTeal,
+        );
+        _load(forceRefresh: true);
+      } else {
+        _showSnack('Failed: ${result.error}', isError: true);
+      }
     }
   }
 
@@ -363,7 +390,13 @@ class _DroneServiceDashboardScreenState
         record: r,
         statusColor: _statusColor,
         onStart: () => _quickStatus(r, 'In Progress'),
-        onComplete: () => _quickStatus(r, 'Completed'),
+        onComplete: () {
+          if (r.isDroneCheckedIn) {
+            _toggleCheckInOut(r);
+          } else {
+            _quickStatus(r, 'Completed');
+          }
+        },
         onCancel: () => _quickStatus(r, 'Cancelled'),
         onDelete: () => _delete(r),
         onToggleCheckInOut: () {
@@ -528,7 +561,7 @@ class _DroneServiceDashboardScreenState
       final matchInOut = switch (_historyInOutFilter) {
         'checkedIn' => r.isDroneCheckedIn,
         'checkedOut' => r.isDroneCheckedOut,
-        'awaiting' => r.checkedInAt == null,
+        'awaiting' => r.checkedInAt == null && r.checkedOutAt == null,
         _ => true,
       };
       return matchSearch && matchInOut;
@@ -549,7 +582,7 @@ class _DroneServiceDashboardScreenState
       'total': list.length,
       'checkedIn': list.where((r) => r.isDroneCheckedIn).length,
       'checkedOut': list.where((r) => r.isDroneCheckedOut).length,
-      'awaiting': list.where((r) => r.checkedInAt == null).length,
+      'awaiting': list.where((r) => r.checkedInAt == null && r.checkedOutAt == null).length,
     };
   }
 
@@ -1005,18 +1038,23 @@ class _CheckInOutRow extends StatelessWidget {
     final checkedIn = record.isDroneCheckedIn;
     final checkedOut = record.isDroneCheckedOut;
     final fmt = DateFormat('d MMM, h:mm a');
+    final visitCount = record.effectiveVisits.length;
+    final visitSuffix = visitCount > 1 ? '  ·  Visit $visitCount' : '';
 
     String label;
     String? subLabel;
     Color color;
     if (checkedOut) {
-      label = 'Drone handed back out';
-      subLabel = 'In: ${fmt.format(record.checkedInAt!)}  ·  Out: ${fmt.format(record.checkedOutAt!)}';
+      label = kHandoverLabels[record.handoverType ?? kHandoverCompleted] ??
+          'Drone handed back out';
+      subLabel =
+      '${record.checkedInAt != null ? 'In: ${fmt.format(record.checkedInAt!)}  ·  ' : ''}Out: ${fmt.format(record.checkedOutAt!)}$visitSuffix';
       color = kGreen;
     } else if (checkedIn) {
       label = 'Drone is at the shop';
       subLabel = 'Checked in ${fmt.format(record.checkedInAt!)}'
-          '${record.checkedInBy != null && record.checkedInBy!.isNotEmpty ? ' by ${record.checkedInBy}' : ''}';
+          '${record.checkedInBy != null && record.checkedInBy!.isNotEmpty ? ' by ${record.checkedInBy}' : ''}'
+          '$visitSuffix';
       color = kTeal;
     } else {
       label = 'Awaiting drone drop-off';
@@ -1026,7 +1064,9 @@ class _CheckInOutRow extends StatelessWidget {
 
     return Row(children: [
       Icon(
-        checkedOut ? Icons.task_alt_rounded : (checkedIn ? Icons.garage_rounded : Icons.hourglass_empty_rounded),
+        checkedOut
+            ? Icons.task_alt_rounded
+            : (checkedIn ? Icons.garage_rounded : Icons.hourglass_empty_rounded),
         size: 15,
         color: color,
       ),
@@ -1035,11 +1075,16 @@ class _CheckInOutRow extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(label, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: checkedOut ? kGreen : kNavy)),
+            Text(label,
+                style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: checkedOut ? kGreen : kNavy)),
             if (subLabel != null)
               Padding(
                 padding: const EdgeInsets.only(top: 1),
-                child: Text(subLabel, style: TextStyle(fontSize: 10.5, color: Colors.grey.shade500)),
+                child: Text(subLabel,
+                    style: TextStyle(fontSize: 10.5, color: Colors.grey.shade500)),
               ),
           ],
         ),
@@ -1051,7 +1096,13 @@ class _CheckInOutRow extends StatelessWidget {
           activeThumbColor: kTeal,
         )
       else
-        Icon(Icons.check_circle_rounded, size: 20, color: kGreen),
+        TextButton.icon(
+          onPressed: onToggle,
+          icon: const Icon(Icons.add_rounded, size: 16, color: kTeal),
+          label: const Text('New Visit',
+              style: TextStyle(
+                  fontSize: 11.5, fontWeight: FontWeight.w700, color: kTeal)),
+        ),
     ]);
   }
 }
@@ -1260,6 +1311,34 @@ class _ServiceDetailSheet extends StatelessWidget {
           _row(Icons.flag_outlined, 'Priority', record.priority),
           if (record.cost != null) _row(Icons.currency_rupee_rounded, 'Cost', record.cost!.toStringAsFixed(2)),
           if (record.notes != null && record.notes!.trim().isNotEmpty) _row(Icons.notes_rounded, 'Notes', record.notes!),
+          if ((record.serviceLocation ?? '').trim().isNotEmpty)
+            _row(Icons.place_outlined, 'Location', record.serviceLocation!),
+          if ((record.partsDescription ?? '').trim().isNotEmpty)
+            _row(Icons.settings_suggest_outlined, 'Parts', record.partsDescription!),
+          if (record.totalAmount != null || record.paidAmount != null) ...[
+            _row(Icons.payments_outlined, 'Payment',
+                '${record.paymentStatus}${record.paymentMode != null ? ' · ${record.paymentMode}' : ''}'),
+            _row(Icons.currency_rupee_rounded, 'Total / Paid',
+                '₹${(record.totalAmount ?? 0).toStringAsFixed(2)} / ₹${(record.paidAmount ?? 0).toStringAsFixed(2)}'),
+            _row(Icons.account_balance_wallet_outlined, 'Balance',
+                '₹${record.balance.toStringAsFixed(2)}'),
+          ],
+          if (record.effectiveVisits.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text('VISITS (${record.effectiveVisits.length})',
+                style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.1,
+                    color: Colors.grey.shade500)),
+            const SizedBox(height: 6),
+            // latest 3 only, so the sheet never overflows — all visits are
+            // listed on the Edit screen
+            for (final v in record.effectiveVisits.reversed.take(3)) _visitRow(v),
+            if (record.effectiveVisits.length > 3)
+              Text('+ ${record.effectiveVisits.length - 3} earlier — open Edit to see all',
+                  style: TextStyle(fontSize: 11, color: Colors.grey.shade500)),
+          ],
           const SizedBox(height: 14),
           Container(
             padding: const EdgeInsets.all(12),
@@ -1322,6 +1401,37 @@ class _ServiceDetailSheet extends StatelessWidget {
     );
   }
 
+  Widget _visitRow(ServiceVisit v) {
+    final fmt = DateFormat('d MMM, h:mm a');
+    final out = v.outAt == null
+        ? 'At shop'
+        : '${fmt.format(v.outAt!)} · ${kHandoverLabels[v.handoverType] ?? 'Handed over'}';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF0F4F8),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(v.serviceType,
+              style: const TextStyle(
+                  fontSize: 12.5, fontWeight: FontWeight.w800, color: Color(0xFF0A1628))),
+          const SizedBox(height: 3),
+          Text('In: ${fmt.format(v.inAt)}${(v.inBy ?? '').isNotEmpty ? ' · ${v.inBy}' : ''}',
+              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600)),
+          Text('Out: $out${(v.outBy ?? '').isNotEmpty ? ' · ${v.outBy}' : ''}',
+              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600)),
+          if ((v.parts ?? '').isNotEmpty)
+            Text('Parts: ${v.parts}',
+                style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600)),
+        ]),
+      ),
+    );
+  }
+
   Widget _row(IconData icon, String label, String value) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
@@ -1349,219 +1459,6 @@ class _ServiceDetailSheet extends StatelessWidget {
     );
   }
 }
-
-// ── CHECK-IN / CHECK-OUT DIALOG ──────────────────────────────────────────
-// Captures exactly who handed over / received the drone and exactly when,
-// so the history page can show a complete in/out trail. Defaults to "now"
-// and the current logged-in user, both editable.
-
-class _CheckInOutEntry {
-  final String handledBy;
-  final DateTime time;
-  const _CheckInOutEntry({required this.handledBy, required this.time});
-}
-
-class _CheckInOutDialog extends StatefulWidget {
-  final DroneServiceRecord record;
-  final bool isCheckingIn;
-  final String? defaultName;
-  const _CheckInOutDialog({
-    required this.record,
-    required this.isCheckingIn,
-    this.defaultName,
-  });
-
-  @override
-  State<_CheckInOutDialog> createState() => _CheckInOutDialogState();
-}
-
-class _CheckInOutDialogState extends State<_CheckInOutDialog> {
-  static const Color kNavy = Color(0xFF0A1628);
-  static const Color kTeal = Color(0xFF00D4AA);
-  static const Color kGreen = Color(0xFF00B894);
-
-  late final TextEditingController _nameCtrl;
-  late DateTime _when;
-
-  @override
-  void initState() {
-    super.initState();
-    _nameCtrl = TextEditingController(text: widget.defaultName ?? '');
-    _when = DateTime.now();
-  }
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    super.dispose();
-  }
-
-  Color get _accent => widget.isCheckingIn ? kTeal : kGreen;
-
-  Future<void> _pickDate() async {
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: _when,
-      firstDate: DateTime.now().subtract(const Duration(days: 365)),
-      lastDate: DateTime.now().add(const Duration(days: 1)),
-      builder: (context, child) => Theme(
-        data: ThemeData.light().copyWith(colorScheme: ColorScheme.light(primary: _accent)),
-        child: child!,
-      ),
-    );
-    if (picked != null) {
-      setState(() => _when = DateTime(picked.year, picked.month, picked.day, _when.hour, _when.minute));
-    }
-  }
-
-  Future<void> _pickTime() async {
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.fromDateTime(_when),
-      builder: (context, child) => Theme(
-        data: ThemeData.light().copyWith(colorScheme: ColorScheme.light(primary: _accent)),
-        child: child!,
-      ),
-    );
-    if (picked != null) {
-      setState(() => _when = DateTime(_when.year, _when.month, _when.day, picked.hour, picked.minute));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final title = widget.isCheckingIn ? 'Check In Drone' : 'Check Out Drone';
-    final subtitle = widget.isCheckingIn
-        ? '${widget.record.droneName} has arrived for service'
-        : '${widget.record.droneName} is being handed back';
-    return Dialog(
-      backgroundColor: Colors.white,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(22, 22, 22, 16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(children: [
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(color: _accent.withValues(alpha: 0.12), shape: BoxShape.circle),
-                child: Icon(widget.isCheckingIn ? Icons.login_rounded : Icons.logout_rounded, color: _accent, size: 20),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: kNavy)),
-                    Text(subtitle, style: TextStyle(fontSize: 12, color: Colors.grey.shade500)),
-                  ],
-                ),
-              ),
-            ]),
-            const SizedBox(height: 20),
-            TextField(
-              controller: _nameCtrl,
-              readOnly: true, // auto-filled from login — not editable
-              enableInteractiveSelection: false,
-              style: const TextStyle(color: kNavy, fontSize: 14, fontWeight: FontWeight.w600),
-              cursorColor: _accent,
-              decoration: InputDecoration(
-                suffixIcon: const Icon(Icons.lock_outline_rounded, size: 18),
-                labelText: widget.isCheckingIn ? 'Received by (auto)' : 'Handed over by (auto)',
-                labelStyle: TextStyle(color: Colors.grey.shade600, fontSize: 13),
-                prefixIcon: Icon(Icons.person_outline_rounded, color: _accent, size: 20),
-                filled: true,
-                fillColor: const Color(0xFFF0F4F8),
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: _accent, width: 1.5)),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Row(children: [
-              Expanded(
-                child: InkWell(
-                  onTap: _pickDate,
-                  borderRadius: BorderRadius.circular(12),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 12),
-                    decoration: BoxDecoration(color: const Color(0xFFF0F4F8), borderRadius: BorderRadius.circular(12)),
-                    child: Row(children: [
-                      Icon(Icons.calendar_month_outlined, size: 16, color: _accent),
-                      const SizedBox(width: 8),
-                      Text(DateFormat('d MMM yyyy').format(_when), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy)),
-                    ]),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: InkWell(
-                  onTap: _pickTime,
-                  borderRadius: BorderRadius.circular(12),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 12),
-                    decoration: BoxDecoration(color: const Color(0xFFF0F4F8), borderRadius: BorderRadius.circular(12)),
-                    child: Row(children: [
-                      Icon(Icons.access_time_rounded, size: 16, color: _accent),
-                      const SizedBox(width: 8),
-                      Text(DateFormat('h:mm a').format(_when), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kNavy)),
-                    ]),
-                  ),
-                ),
-              ),
-            ]),
-            const SizedBox(height: 20),
-            Row(children: [
-              Expanded(
-                child: TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: Text('Cancel', style: TextStyle(color: Colors.grey.shade600, fontWeight: FontWeight.w700)),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: ElevatedButton(
-                  onPressed: () {
-                    final name = _nameCtrl.text.trim();
-                    if (name.isEmpty) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Please enter a name')),
-                      );
-                      return;
-                    }
-                    Navigator.pop(context, _CheckInOutEntry(handledBy: name, time: _when));
-                  },
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: _accent,
-                    foregroundColor: Colors.white,
-                    elevation: 0,
-                    padding: const EdgeInsets.symmetric(vertical: 13),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  child: Text(widget.isCheckingIn ? 'Check In' : 'Check Out',
-                      style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
-                ),
-              ),
-            ]),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// ── EMPTY / ERROR ──────────────────────────────────────────────────────────
-// Both views use Center + SingleChildScrollView so they center normally
-// when there's enough room, but become scrollable instead of overflowing
-// (the yellow/black "RenderFlex overflowed" stripe) when there isn't.
-//
-// NOTE: Do NOT wrap these in LayoutBuilder — SliverFillRemaining requires
-// its child to support returning intrinsic dimensions during some layout
-// passes, and LayoutBuilder explicitly throws on that
-// ("does not support returning intrinsic dimensions"). Center's default
-// behavior handles sizing fine without needing LayoutBuilder at all.
 
 class _EmptyView extends StatelessWidget {
   final VoidCallback onAdd;

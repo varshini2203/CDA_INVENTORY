@@ -21,10 +21,6 @@ const List<String> kServiceStatuses = [
   'Cancelled',
 ];
 
-// Display labels shown to the user — kept separate from the raw status
-// values above (which are what's stored in Firestore and used for
-// filtering) so the on-screen wording can speak the "drone in / drone
-// out" language without touching any stored data or query logic.
 const Map<String, String> kServiceStatusLabels = {
   'Scheduled': 'Scheduled',
   'In Progress': 'Drone In',
@@ -32,8 +28,6 @@ const Map<String, String> kServiceStatusLabels = {
   'Cancelled': 'Cancelled',
 };
 
-// Longer form used where there's room to spell it out (e.g. the detail
-// sheet's status badge).
 const Map<String, String> kServiceStatusLongLabels = {
   'Scheduled': 'Scheduled',
   'In Progress': 'Drone Service In',
@@ -42,3 +36,28 @@ const Map<String, String> kServiceStatusLongLabels = {
 };
 
 const List<String> kServicePriorities = ['Low', 'Normal', 'High', 'Urgent'];
+
+// ── Service location (manual) ───────────────────────────────────────────
+const String kLocationShop = 'At Shop';
+const String kLocationOther = 'Other';
+const List<String> kServiceLocationTypes = [kLocationShop, kLocationOther];
+const Map<String, String> kServiceLocationLabels = {
+  kLocationShop: 'At Shop',
+  kLocationOther: 'Other (type manually)',
+};
+
+// ── Handover types (both end the visit and both stamp the out time) ─────
+const String kHandoverCompleted = 'Completed';
+const String kHandoverReturned = 'Returned';
+const List<String> kHandoverTypes = [kHandoverCompleted, kHandoverReturned];
+const Map<String, String> kHandoverLabels = {
+  kHandoverCompleted: 'Complete / Handover',
+  kHandoverReturned: 'Return / Handover',
+};
+const Map<String, String> kHandoverHints = {
+  kHandoverCompleted: 'Service finished — drone handed over to the customer',
+  kHandoverReturned: 'Drone returned to the customer without completing service',
+};
+
+// ── Payment ─────────────────────────────────────────────────────────────
+const List<String> kPaymentStatuses = ['Unpaid', 'Partial', 'Paid'];

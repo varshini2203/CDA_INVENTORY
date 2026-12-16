@@ -10,6 +10,10 @@
 // Purchases screens use) and never changes them. Tapping a row opens the
 // existing Invoice view / Purchase screen.
 //
+// FROM - TO date: two date boxes under the filters. Picking either one
+// switches the range to "Custom" and filters by that From..To (both days
+// included). Presets (Today / This Month ...) fill the boxes too. ✕ clears.
+//
 // Access: Sale rows need the 'invoices' module, Purchase rows need the
 // 'purchases' module, Estimate rows need the 'sales' module (same rule as the Sale Invoices / Purchases menu), so
 // an employee never sees data they could not open elsewhere.
@@ -309,6 +313,103 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
       return;
     }
     setState(() => _range = r);
+  }
+
+  // ── FROM / TO date boxes ────────────────────────────────────────────────
+  DateTime? get _fromDate => _currentRange()?.start;
+  DateTime? get _toDate {
+    final r = _currentRange();
+    return r?.end.subtract(const Duration(days: 1));
+  }
+
+  Future<void> _pickFromTo({required bool isFrom}) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final initial = (isFrom ? _fromDate : _toDate) ?? today;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(now.year + 1, 12, 31),
+      helpText: isFrom ? 'FROM DATE' : 'TO DATE',
+    );
+    if (picked == null) return;
+    var from = _fromDate ?? picked;
+    var to = _toDate ?? picked;
+    if (isFrom) {
+      from = picked;
+      if (to.isBefore(from)) to = from;
+    } else {
+      to = picked;
+      if (from.isAfter(to)) from = to;
+    }
+    setState(() {
+      _custom = DateTimeRange(start: from, end: to);
+      _range = _Range.custom;
+    });
+  }
+
+  void _clearFromTo() => setState(() {
+    _custom = null;
+    _range = _Range.all;
+  });
+
+  static String _ddmmyyyy(DateTime d) =>
+      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+
+  Widget _fromToBar() {
+    Widget box(String label, DateTime? value, bool isFrom) {
+      return InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => _pickFromTo(isFrom: isFrom),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+                color: value != null ? _blue : Colors.grey.shade300,
+                width: value != null ? 1.4 : 1),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(label,
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.grey.shade600)),
+            const SizedBox(width: 10),
+            Text(value == null ? 'dd/mm/yyyy' : _ddmmyyyy(value),
+                style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: value == null ? Colors.grey.shade400 : Colors.black87)),
+            const SizedBox(width: 8),
+            const Icon(Icons.calendar_today_rounded, size: 15, color: _blue),
+          ]),
+        ),
+      );
+    }
+
+    final from = _fromDate;
+    final to = _toDate;
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        box('From', from, true),
+        Text('-',
+            style: TextStyle(
+                fontSize: 16, fontWeight: FontWeight.w800, color: Colors.grey.shade600)),
+        box('To', to, false),
+        if (from != null || to != null)
+          IconButton(
+            tooltip: 'Clear dates',
+            icon: const Icon(Icons.close_rounded, color: _red, size: 20),
+            onPressed: _clearFromTo,
+          ),
+      ],
+    );
   }
 
   Future<void> _open(_Txn t) async {
@@ -777,6 +878,8 @@ class _AllTransactionsScreenState extends State<AllTransactionsScreen> {
             ),
           ],
         ),
+        const SizedBox(height: 10),
+        _fromToBar(),
         const SizedBox(height: 12),
         Text('${rows.length} transaction${rows.length == 1 ? '' : 's'}',
             style: TextStyle(

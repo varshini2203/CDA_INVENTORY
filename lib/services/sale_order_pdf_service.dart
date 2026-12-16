@@ -120,6 +120,9 @@ class SaleOrderPdfService {
                       if ((order.customer?.phone ?? '').isNotEmpty)
                         pw.Text('Contact No. : ${order.customer?.phone}',
                             style: const pw.TextStyle(fontSize: 9)),
+                      if ((order.customer?.email ?? '').isNotEmpty)
+                        pw.Text('Email : ${order.customer?.email}',
+                            style: const pw.TextStyle(fontSize: 9)),
                     ],
                   ),
                 ),

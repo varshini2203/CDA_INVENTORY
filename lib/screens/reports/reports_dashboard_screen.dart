@@ -13,6 +13,7 @@ import 'purchase_report_screen.dart';
 import 'new_products_report_screen.dart';
 import 'overall_stock_report_screen.dart';
 import 'stock_management_report_screen.dart';
+import 'details_reports_screen.dart';
 import 'package:cda_inventory/models/purchase.dart';
 import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/models/stock.dart';
@@ -187,7 +188,7 @@ class _ReportsDashboardScreenState extends State<ReportsDashboardScreen>
       // time it's called in a session (see ReportService's internal
       // cache) — every call after that, including this one, is free.
       final invoiceAll =
-          canInvoices ? await ReportService.fetchAllInvoices() : <Invoice>[];
+      canInvoices ? await ReportService.fetchAllInvoices() : <Invoice>[];
 
       final droneFiltered = droneAll
           .where((r) => r.timestamp != null && _dateInRange(r.timestamp!, _range))
@@ -202,7 +203,7 @@ class _ReportsDashboardScreenState extends State<ReportsDashboardScreen>
       }).toList();
 
       final allPurchases =
-          canPurchases ? await PurchaseService.getAllPurchases() : <Purchase>[];
+      canPurchases ? await PurchaseService.getAllPurchases() : <Purchase>[];
       final purchasesFiltered = _filterPurchasesByRange(allPurchases, _range);
 
       // New Products — date-ranged like Purchases/Invoices above.
@@ -446,6 +447,21 @@ class _ReportsDashboardScreenState extends State<ReportsDashboardScreen>
                     const SizedBox(height: 16),
                     FadeTransition(opacity: _fadeAnim, child: _fullReportCard()),
                     const SizedBox(height: 20),
+                    _sectionLabel('DETAILS — ALL REPORTS'),
+                    const SizedBox(height: 8),
+                    _ReportListTile(
+                      icon: Icons.dashboard_customize_rounded,
+                      title: 'Details',
+                      subtitle: 'Sale, Purchase, Day Book, P&L, Party, GST, Stock, Expense & Order reports',
+                      color: kTeal,
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(settings: const RouteSettings(name: 'Details Reports'),
+                            builder: (_) => DetailsReportsScreen(
+                                initialRange: _range, initialBranch: _selectedBranch)),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
                     _sectionLabel('DETAILED REPORTS'),
                     const SizedBox(height: 8),
                     _ReportListTile(
@@ -489,35 +505,35 @@ class _ReportsDashboardScreenState extends State<ReportsDashboardScreen>
                       ),
                     ),
                     if (canInvoices)
-                    _ReportListTile(
-                      icon: Icons.receipt_long_rounded,
-                      title: 'Invoice List',
-                      subtitle: '${_invoiceRows.length} invoices',
-                      color: kTeal,
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(settings: const RouteSettings(name: 'Invoice Report'),
-                            builder: (_) => ModuleGuard(
-                                module: RestrictedModules.invoices,
-                                child: InvoiceReportScreen(
-                                    initialRange: _range, initialBranch: _selectedBranch))),
+                      _ReportListTile(
+                        icon: Icons.receipt_long_rounded,
+                        title: 'Invoice List',
+                        subtitle: '${_invoiceRows.length} invoices',
+                        color: kTeal,
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(settings: const RouteSettings(name: 'Invoice Report'),
+                              builder: (_) => ModuleGuard(
+                                  module: RestrictedModules.invoices,
+                                  child: InvoiceReportScreen(
+                                      initialRange: _range, initialBranch: _selectedBranch))),
+                        ),
                       ),
-                    ),
                     if (canPurchases)
-                    _ReportListTile(
-                      icon: Icons.shopping_cart_rounded,
-                      title: 'Purchases',
-                      subtitle: '${_purchasesInRange.length} purchases',
-                      color: kAmber,
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(settings: const RouteSettings(name: 'Purchase Report'),
-                            builder: (_) => ModuleGuard(
-                                module: RestrictedModules.purchases,
-                                child: PurchaseReportScreen(
-                                    initialRange: _range, initialBranch: _selectedBranch))),
+                      _ReportListTile(
+                        icon: Icons.shopping_cart_rounded,
+                        title: 'Purchases',
+                        subtitle: '${_purchasesInRange.length} purchases',
+                        color: kAmber,
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(settings: const RouteSettings(name: 'Purchase Report'),
+                              builder: (_) => ModuleGuard(
+                                  module: RestrictedModules.purchases,
+                                  child: PurchaseReportScreen(
+                                      initialRange: _range, initialBranch: _selectedBranch))),
+                        ),
                       ),
-                    ),
                     _ReportListTile(
                       icon: Icons.inventory_2_rounded,
                       title: 'New Products',
@@ -719,8 +735,8 @@ class _ReportsDashboardScreenState extends State<ReportsDashboardScreen>
 
   Widget _fullReportCard() {
     final dataLabel = context
-            .read<CurrentAccess>()
-            .canAccessModule(RestrictedModules.invoices)
+        .read<CurrentAccess>()
+        .canAccessModule(RestrictedModules.invoices)
         ? 'Drone, stock & invoice data'
         : 'Drone & stock data';
     return Container(

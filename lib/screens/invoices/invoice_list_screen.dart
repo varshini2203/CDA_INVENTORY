@@ -23,6 +23,13 @@ import 'package:cda_inventory/widgets/common/sales_filters.dart';
 import 'package:cda_inventory/services/sale_invoices_report_service.dart';
 import 'package:cda_inventory/services/excel_export_service.dart';
 import 'package:cda_inventory/services/pdf_export_service.dart';
+import 'package:cda_inventory/services/invoice_challan_pdf_service.dart';
+import 'package:cda_inventory/services/new_product_sale_service.dart';
+import 'package:cda_inventory/services/invoice_vyapar_pdf_service.dart';
+import 'invoice_row_actions.dart';
+import 'credit_note_from_invoice_screen.dart';
+import 'invoice_pdf_preview_screen.dart';
+import 'package:cda_inventory/services/pdf_doc_theme.dart';
 
 class InvoiceListScreen extends StatefulWidget {
   const InvoiceListScreen({super.key});
@@ -237,12 +244,14 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     return parts.join('  |  ');
   }
 
+  // Cancelled invoices are listed but not counted (same as Vyapar).
+  Iterable<Invoice> get _countedInvoices => _filteredInvoices.where((i) => i.status != 'Cancelled');
   double get _totalSalesAmount =>
-      _filteredInvoices.fold(0.0, (sum, inv) => sum + inv.displayAmount);
+      _countedInvoices.fold(0.0, (sum, inv) => sum + inv.displayAmount);
   double get _totalReceived =>
-      _filteredInvoices.fold(0.0, (sum, inv) => sum + inv.amountPaid);
+      _countedInvoices.fold(0.0, (sum, inv) => sum + inv.amountPaid);
   double get _totalBalance =>
-      _filteredInvoices.fold(0.0, (sum, inv) => sum + inv.balanceDue);
+      _countedInvoices.fold(0.0, (sum, inv) => sum + inv.balanceDue);
 
   // ── Delete (single, with undo) ──────────────────────────────────────────
   void _showDeleteConfirmDialog(Invoice invoice) {
@@ -425,6 +434,118 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
         margin: const EdgeInsets.all(12),
       ),
     );
+  }
+
+  // ── Vyapar-style ⋮ menu ─────────────────────────────────────────────────
+  Future<void> _onMenu(String action, Invoice inv) async {
+    switch (action) {
+      case InvoiceMenu.viewEdit:
+        _navigateToEditInvoice(inv);
+        break;
+      case InvoiceMenu.eInvoice:
+        await showEInvoiceInfo(context, inv);
+        break;
+      case InvoiceMenu.toReturn:
+        await Navigator.push(
+            context,
+            MaterialPageRoute(
+                settings: const RouteSettings(name: 'Credit Note'),
+                builder: (_) => CreditNoteFromInvoiceScreen(invoice: inv)));
+        break;
+      case InvoiceMenu.challan:
+        await InvoicePdfPreviewScreen.open(
+          context,
+          title: 'Delivery Challan',
+          fileBase: 'Delivery_Challan_${inv.invoiceNo}',
+          shareText: 'Delivery Challan ${inv.invoiceNo}',
+          buildPdf: (th) => InvoiceChallanPdfService.generate(inv, theme: th),
+        );
+        break;
+      case InvoiceMenu.payments:
+        await showPaymentHistoryDialog(context, inv);
+        break;
+      case InvoiceMenu.cancel:
+        await _cancelInvoice(inv);
+        break;
+      case InvoiceMenu.delete:
+        _showDeleteConfirmDialog(inv);
+        break;
+      case InvoiceMenu.duplicate:
+        final result = await Navigator.push(
+            context,
+            MaterialPageRoute(
+                settings: const RouteSettings(name: 'Add Invoice'),
+                builder: (_) => AddInvoiceScreen(duplicateFrom: inv)));
+        if (result == true) _loadInvoices();
+        break;
+      case InvoiceMenu.openPdf:
+        try {
+          final bytes = await InvoiceVyaparPdfService.generate(inv, theme: await PdfDocTheme.loadSaved());
+          await Printing.sharePdf(bytes: bytes, filename: 'Invoice_${inv.invoiceNo}.pdf');
+        } catch (e) {
+          _showSnack('Could not open PDF: $e', isError: true);
+        }
+        break;
+      case InvoiceMenu.preview:
+        await InvoicePdfPreviewScreen.open(
+          context,
+          title: 'Tax Invoice',
+          fileBase: 'Invoice_${inv.invoiceNo}',
+          shareText: 'Invoice ${inv.invoiceNo}',
+          buildPdf: (th) => InvoiceVyaparPdfService.generate(inv, theme: th),
+        );
+        break;
+      case InvoiceMenu.print:
+        try {
+          final bytes = await InvoiceVyaparPdfService.generate(inv, theme: await PdfDocTheme.loadSaved());
+          await Printing.layoutPdf(name: 'Invoice_${inv.invoiceNo}.pdf', onLayout: (_) async => bytes);
+        } catch (e) {
+          _showSnack('Could not print: $e', isError: true);
+        }
+        break;
+      case InvoiceMenu.history:
+        await showInvoiceHistoryDialog(context, inv);
+        break;
+    }
+  }
+
+  /// Cancel = keep the invoice for records, mark it Cancelled, put the sold
+  /// New Products stock back. Not counted in totals any more.
+  Future<void> _cancelInvoice(Invoice inv) async {
+    if (inv.status == 'Cancelled') {
+      _showSnack('Invoice ${inv.invoiceNo} is already cancelled');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Cancel Invoice', style: TextStyle(fontWeight: FontWeight.w700)),
+        content: Text(
+          'Cancel invoice ${inv.invoiceNo}?\n\nIt stays in the list as "Cancelled", is not counted in totals, '
+              'and its New Products stock goes back.',
+          style: TextStyle(color: Colors.grey.shade700),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('No')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: kRed, foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Cancel Invoice'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || inv.id == null) return;
+    try {
+      await _invoiceService.updateStatus(inv.id!, 'Cancelled');
+      try {
+        await NewProductSaleService.deleteSalesForInvoice(inv.id!);
+      } catch (_) {}
+      _showSnack('Invoice ${inv.invoiceNo} cancelled');
+      _loadInvoices(forceRefresh: true);
+    } catch (e) {
+      _showSnack('Could not cancel: $e', isError: true);
+    }
   }
 
   void _navigateToAddInvoice() async {
@@ -807,8 +928,7 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       paymentType: _paymentType,
       money0: _money0,
       onView: _navigateToViewInvoice,
-      onEdit: _navigateToEditInvoice,
-      onDelete: _showDeleteConfirmDialog,
+      onMenu: _onMenu,
       onPrint: _printInvoice,
       onShare: _shareInvoice,
     );
@@ -888,8 +1008,7 @@ class _InvoiceTable extends StatelessWidget {
   final String Function(Invoice) paymentType;
   final NumberFormat money0;
   final void Function(Invoice) onView;
-  final void Function(Invoice) onEdit;
-  final void Function(Invoice) onDelete;
+  final void Function(String action, Invoice inv) onMenu;
   final void Function(Invoice) onPrint;
   final void Function(Invoice) onShare;
 
@@ -899,8 +1018,7 @@ class _InvoiceTable extends StatelessWidget {
     required this.paymentType,
     required this.money0,
     required this.onView,
-    required this.onEdit,
-    required this.onDelete,
+    required this.onMenu,
     required this.onPrint,
     required this.onShare,
   });
@@ -985,8 +1103,9 @@ class _InvoiceTable extends StatelessWidget {
   }
 
   Widget _dataRow(BuildContext context, Invoice inv, int index) {
-    final status = inv.effectiveStatus;
-    final color = statusColor(status);
+    final cancelled = inv.status == 'Cancelled';
+    final status = cancelled ? 'Cancelled' : inv.effectiveStatus;
+    final color = cancelled ? Colors.grey : statusColor(status);
     return InkWell(
       onTap: () => onView(inv),
       child: Container(
@@ -1057,15 +1176,31 @@ class _InvoiceTable extends StatelessWidget {
               PopupMenuButton<String>(
                 icon: const Icon(Icons.more_vert_rounded, size: 18, color: _InvoiceListScreenState.kTextMute),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                onSelected: (v) {
-                  if (v == 'view') onView(inv);
-                  if (v == 'edit') onEdit(inv);
-                  if (v == 'delete') onDelete(inv);
-                },
+                color: Colors.white,
+                tooltip: 'More',
+                onSelected: (v) => onMenu(v, inv),
                 itemBuilder: (_) => [
-                  const PopupMenuItem(value: 'view', child: Text('View')),
-                  const PopupMenuItem(value: 'edit', child: Text('Edit')),
-                  const PopupMenuItem(value: 'delete', child: Text('Delete')),
+                  for (final it in InvoiceMenu.items)
+                    PopupMenuItem<String>(
+                      value: it.$1,
+                      height: 38,
+                      enabled: !(it.$1 == InvoiceMenu.cancel && cancelled),
+                      child: Row(children: [
+                        Icon(it.$3,
+                            size: 18,
+                            color: it.$1 == InvoiceMenu.delete || it.$1 == InvoiceMenu.cancel
+                                ? _InvoiceListScreenState.kRed
+                                : const Color(0xFF111827)),
+                        const SizedBox(width: 10),
+                        Text(it.$2,
+                            style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: it.$1 == InvoiceMenu.delete
+                                    ? _InvoiceListScreenState.kRed
+                                    : const Color(0xFF111827))),
+                      ]),
+                    ),
                 ],
               ),
             ]),

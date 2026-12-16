@@ -6,10 +6,19 @@
 // (Item / Serial No. / Description / Qty / Unit / Price-per-unit /
 // Discount % + Amount / Tax % + Amount / Amount), Terms & Conditions,
 // Payment Type, Shipping, Round Off, Total, Upload Bill, Print + Save.
+//
+// NEW PRODUCTS LINK
+//   • Item search lists New Products. Picking one links the row to it.
+//   • "Add Products" (button / "+ Add new product" in the search list)
+//     opens a Vyapar "Add Item" popup for a brand-new product.
+//   • On Save every row goes into New Products with the exact qty
+//     (NewProductPurchaseService): linked rows -> qty UP, new rows -> new
+//     product created. Sales later reduce it and remove it at 0.
 
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/common/email_id_field.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 import 'package:printing/printing.dart';
@@ -17,11 +26,14 @@ import 'package:cda_inventory/models/purchase.dart';
 import 'package:cda_inventory/models/invoice_line_item.dart';
 import 'package:cda_inventory/widgets/common/serial_numbers_dialog.dart';
 import 'package:cda_inventory/models/customer_details.dart';
-import 'package:cda_inventory/models/product.dart';
+import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/services/purchase_service.dart';
 import 'package:cda_inventory/services/purchase_pdf_service.dart';
-import 'package:cda_inventory/services/product_service.dart';
+import 'package:cda_inventory/services/new_product_service.dart';
+import 'package:cda_inventory/services/new_product_purchase_service.dart';
+import 'package:cda_inventory/services/current_user_service.dart';
 import 'package:cda_inventory/constants/payment_modes.dart';
+import 'purchase_add_product_dialog.dart';
 
 // ── One editable row in the item table ────────────────────────────────────
 class _ItemRow {
@@ -36,6 +48,10 @@ class _ItemRow {
   final TextEditingController discAmountController = TextEditingController();
   String unit;
   double? taxPercent; // null == 'Select'
+  String? newProductId; // linked New Product (picked from the list)
+  String? linkedName;   // name of that product (link drops if text changes)
+  NewProduct? draft;    // details from the "Add Products" popup
+  String typed = '';    // last text typed in the item box
 
   _ItemRow({required this.id, this.unit = 'NONE', this.taxPercent});
 
@@ -64,6 +80,7 @@ class _ItemRow {
     unitPrice: price,
     discountPercent: discPercent,
     taxPercent: taxPercent ?? 0,
+    newProductId: newProductId,
   );
 
   void dispose() {
@@ -91,6 +108,7 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
 
   final _partyNameController = TextEditingController();
   final _phoneController = TextEditingController();
+  final _emailController = TextEditingController();
   final _billNumberController = TextEditingController();
   final _shippingController = TextEditingController(text: '0');
   final _termsNotesController = TextEditingController(text: 'Thanks for doing business with us!');
@@ -119,17 +137,113 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
   bool _isSaving = false;
   bool get _isEditMode => widget.purchaseToEdit != null;
 
-  // ── Inventory products, loaded once for the item-search Autocomplete ──
-  List<Product> _products = [];
+  // ── New Products, loaded once for the item-search Autocomplete ──────
+  List<NewProduct> _products = [];
 
   Future<void> _loadProducts() async {
     try {
-      final products = await ProductService.getProducts();
+      final products = await NewProductService.getNewProducts(forceRefresh: true);
       if (!mounted) return;
       setState(() => _products = products);
     } catch (_) {
       // Silent — the item field just won't show suggestions if this fails.
     }
+  }
+
+  // Sentinel option = "+ Add new product" entry at the top of the list.
+  static final NewProduct _addNewOption = NewProduct(
+    productId: '__add_new__',
+    productName: '',
+    vendorName: '',
+    purchaseDate: DateTime(2000),
+    branch: '',
+    addedBy: '',
+  );
+
+  static const Map<String, String> _npUnitToPurchase = {
+    'Pcs': 'PCS', 'Set': 'SET', 'Box': 'BOX', 'Kg': 'KG', 'Gram': 'GM',
+    'Meter': 'METER', 'Litre': 'LITRE',
+  };
+
+  /// Fills the row from a New Product picked in the search list.
+  void _applyProductToRow(_ItemRow row, NewProduct p) {
+    row.itemController.text = p.productName;
+    row.newProductId = p.productId;
+    row.linkedName = p.productName;
+    row.draft = null;
+    final price = p.purchaseCost > 0 ? p.purchaseCost : p.salePrice;
+    row.priceController.text = price == 0 ? '' : price.toString();
+    if (_taxRates.contains(p.gstRate)) row.taxPercent = p.gstRate;
+    final u = _npUnitToPurchase[p.unit];
+    if (u != null) row.unit = u;
+    if (p.itemHsn.isNotEmpty && row.serialController.text.trim().isEmpty) {
+      row.serialController.text = p.itemHsn;
+    }
+    if (row.qtyController.text.trim().isEmpty) row.qtyController.text = '1';
+    _recalc();
+  }
+
+  /// Puts a product from the "Add Products" popup into a row
+  /// ([target] row, else the first empty row, else a new row).
+  void _addEntryToBill(PurchaseProductEntry e, {_ItemRow? target}) {
+    _ItemRow? row = target;
+    if (row == null) {
+      for (final r in _rows) {
+        if (r.isEmpty) {
+          row = r;
+          break;
+        }
+      }
+    }
+    if (row == null) {
+      _addRow();
+      row = _rows.last;
+    }
+    row.itemController.text = e.draft.productName;
+    row.newProductId = null;
+    row.linkedName = null;
+    row.draft = e.draft;
+    row.qtyController.text = e.qty.toString();
+    row.priceController.text = e.purchasePrice == 0 ? '' : e.purchasePrice.toString();
+    row.taxPercent = _taxRates.contains(e.taxPercent) ? e.taxPercent : null;
+    row.unit = _units.contains(e.purchaseUnit) ? e.purchaseUnit : 'NONE';
+    if (e.draft.itemHsn.isNotEmpty) row.serialController.text = e.draft.itemHsn;
+    _recalc();
+  }
+
+  Future<void> _openAddProducts({_ItemRow? target, String initialName = ''}) async {
+    bool first = true;
+    await PurchaseAddProductDialog.show(
+      context,
+      branchLabel: NewProductPurchaseService.branchLabel(_selectedBranch),
+      initialName: initialName,
+      onAdd: (entry) {
+        // The first product goes into the row that opened the popup;
+        // "Save & New" products go into the next empty / new rows.
+        _addEntryToBill(entry, target: first ? target : null);
+        first = false;
+      },
+    );
+  }
+
+  /// Small tag under the item name: linked / new product.
+  Widget _rowLinkTag(_ItemRow row) {
+    if (row.itemController.text.trim().isEmpty) return const SizedBox.shrink();
+    final linked = row.newProductId != null;
+    final isDraft = row.draft != null;
+    final text = linked
+        ? 'New Products · stock +qty'
+        : isDraft
+        ? 'New product (Add Products)'
+        : 'New item · will be added';
+    final color = linked ? kGreen : kBlue;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Text(text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 9.5, color: color, fontWeight: FontWeight.w600)),
+    );
   }
 
   // ── Uploaded/scanned bill image (stored as Base64 in Firestore, same
@@ -174,6 +288,7 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
       final p = widget.purchaseToEdit!;
       _partyNameController.text = p.displayVendorName;
       _phoneController.text = p.partyPhone ?? p.party?.phone ?? '';
+      _emailController.text = p.party?.email ?? '';
       _billNumberController.text = p.invoiceNumber;
       _shippingController.text = p.shipping.toStringAsFixed(0);
       _termsNotesController.text = p.termsNotes ?? '';
@@ -186,7 +301,9 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
       _showDescriptionField = (p.description ?? '').isNotEmpty;
       _existingBillImageBase64 = p.imageUrl;
       for (final li in p.lineItems) {
-        final row = _ItemRow(id: li.id, unit: li.unit, taxPercent: li.taxPercent);
+        final row = _ItemRow(id: li.id, unit: li.unit, taxPercent: li.taxPercent)
+          ..newProductId = li.newProductId
+          ..linkedName = li.newProductId != null ? li.description : null;
         row.itemController.text = li.description;
         row.serialController.text = joinSerials(li.serialNumbers);
         row.qtyController.text = li.quantity.toString();
@@ -233,6 +350,7 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
   void dispose() {
     _partyNameController.dispose();
     _phoneController.dispose();
+    _emailController.dispose();
     _billNumberController.dispose();
     _shippingController.dispose();
     _termsNotesController.dispose();
@@ -410,12 +528,13 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
       invoiceNumber: _billNumberController.text.trim(),
       branch: _selectedBranch,
       purchaseDate: _fmtDateStore(_billDate),
-      addedBy: widget.purchaseToEdit?.addedBy,
+      addedBy: widget.purchaseToEdit?.addedBy ?? CurrentUserService.nameSync,
       createdAt: widget.purchaseToEdit?.createdAt ?? DateTime.now(),
       lineItems: validRows.map((r) => r.toLineItem()).toList(),
       party: CustomerDetails(
         name: _partyNameController.text.trim(),
         phone: _phoneController.text.trim().isEmpty ? null : _phoneController.text.trim(),
+        email: EmailIdField.value(_emailController),
         placeOfSupply: _stateOfSupply,
       ),
       partyPhone: _phoneController.text.trim().isEmpty ? null : _phoneController.text.trim(),
@@ -439,6 +558,22 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
     if (_partyNameController.text.trim().isEmpty) {
       _showSnack('Party name is required', isError: true);
       return;
+    }
+    final emailErr = EmailIdField.problem(_emailController.text);
+    if (emailErr != null) {
+      _showSnack(emailErr, isError: true);
+      return;
+    }
+
+    for (final r in validRows) {
+      if (r.itemController.text.trim().isEmpty) {
+        _showSnack('Item name missing in a row', isError: true);
+        return;
+      }
+      if (r.qty <= 0) {
+        _showSnack('"${r.itemController.text.trim()}" – enter qty', isError: true);
+        return;
+      }
     }
 
     for (final r in validRows) {
@@ -464,13 +599,40 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
     try {
       final purchase = _buildDraftPurchase(validRows);
 
-      final result = await PurchaseService.addPurchase(purchase);
+      // Edit -> update the same document (was creating a duplicate before).
+      final result = _isEditMode
+          ? await PurchaseService.updatePurchase(purchase)
+          : await PurchaseService.addPurchase(purchase);
       if (!mounted) return;
-      if (result['success'] == true) {
-        Navigator.pop(context, true);
-      } else {
+      if (result['success'] != true) {
         _showSnack(result['message'] ?? 'Something went wrong', isError: true);
+        return;
       }
+
+      // Stock IN -> New Products (exact qty per row).
+      final id = (result['id'] ?? purchase.id)?.toString();
+      if (id != null && id.isNotEmpty) {
+        final drafts = <String, NewProduct>{
+          for (final r in validRows)
+            if (r.draft != null && r.newProductId == null) r.id: r.draft!,
+        };
+        try {
+          final linked = await NewProductPurchaseService.recordPurchase(
+            purchase.copyWith(id: id),
+            drafts: drafts,
+          );
+          await PurchaseService.updateLineItems(id, linked);
+        } catch (e) {
+          if (mounted) {
+            _showSnack('Purchase saved, but New Products stock update failed: $e', isError: true);
+            await Future.delayed(const Duration(milliseconds: 1200));
+          }
+        }
+      }
+      if (!mounted) return;
+      _showSnack('Purchase saved · ${validRows.length} item(s) stocked in New Products');
+      await Future.delayed(const Duration(milliseconds: 500));
+      if (mounted) Navigator.pop(context, true);
     } catch (e) {
       _showSnack('Failed to save: $e', isError: true);
     } finally {
@@ -553,8 +715,23 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('Purchase',
-                            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: kTextDark)),
+                        Row(children: [
+                          const Text('Purchase',
+                              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: kTextDark)),
+                          const Spacer(),
+                          ElevatedButton.icon(
+                            onPressed: () => _openAddProducts(),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: kBlue,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                            ),
+                            icon: const Icon(Icons.add_box_outlined, size: 18),
+                            label: const Text('Add Products', style: TextStyle(fontWeight: FontWeight.w700)),
+                          ),
+                        ]),
                         const SizedBox(height: 18),
                         _buildPartyAndBillRow(),
                         const SizedBox(height: 22),
@@ -672,6 +849,9 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
               validator: (v) => (v == null || v.trim().isEmpty) ? 'Required' : null,
             ),
             const SizedBox(height: 12),
+            _label('Email ID'),
+            EmailIdField(controller: _emailController, decoration: _fieldDecoration(hint: 'Email ID')),
+            const SizedBox(height: 12),
             _label('Phone number'),
             TextFormField(
               controller: _phoneController,
@@ -732,7 +912,7 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
           children: [
             Expanded(
               flex: 3,
-              child: Row(children: [
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Expanded(
                   flex: 2,
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -744,6 +924,8 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
                       ),
                       validator: (v) => (v == null || v.trim().isEmpty) ? 'Required' : null,
                     ),
+                    const SizedBox(height: 8),
+                    EmailIdField(controller: _emailController, decoration: _fieldDecoration(hint: 'Email ID')),
                   ]),
                 ),
                 const SizedBox(width: 10),
@@ -900,7 +1082,18 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
             child: Text('${index + 1}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kTextSub)),
           ),
           const SizedBox(width: 8),
-          Expanded(child: _cardField(row.itemController, hint: 'Search item', label: 'Item')),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('Item', style: TextStyle(fontSize: 11, color: kTextMute)),
+              const SizedBox(height: 3),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                decoration: BoxDecoration(color: kHeaderBg, borderRadius: BorderRadius.circular(6)),
+                child: _itemSearchField(row),
+              ),
+              _rowLinkTag(row),
+            ]),
+          ),
           IconButton(
             icon: const Icon(Icons.close_rounded, size: 18, color: kTextMute),
             padding: EdgeInsets.zero,
@@ -1089,7 +1282,11 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
         ),
         SizedBox(
           width: cItem,
-          child: _itemSearchField(row),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [_itemSearchField(row), _rowLinkTag(row)],
+          ),
         ),
         SizedBox(
           width: cSerial,
@@ -1206,32 +1403,51 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
     );
   }
 
-  // ── Item search field — Autocomplete over the live `products` (inventory)
-  //    collection. Typing filters by name; selecting a product fills in
-  //    the item name and its current price (and defaults qty to 1 if the
-  //    row's qty is still empty). Uses the row's own controller/focusNode
-  //    so it behaves exactly like a normal cell field otherwise. ────────
+  // ── Item search field — Autocomplete over New Products. Picking one
+  //    links the row (qty goes UP on save). The first entry is always
+  //    "+ Add new product" which opens the Add Products popup. Typing a
+  //    different name drops the link (row becomes a new item). ─────────
   Widget _itemSearchField(_ItemRow row) {
-    return RawAutocomplete<Product>(
+    return RawAutocomplete<NewProduct>(
       textEditingController: row.itemController,
       focusNode: row.itemFocusNode,
       optionsBuilder: (TextEditingValue value) {
         final q = value.text.trim().toLowerCase();
-        if (q.isEmpty) return const Iterable<Product>.empty();
-        return _products.where((p) => p.name.toLowerCase().contains(q)).take(20);
+        final matches = q.isEmpty
+            ? _products.take(20)
+            : _products.where((p) =>
+        p.productName.toLowerCase().contains(q) ||
+            p.productCode.toLowerCase().contains(q)).take(20);
+        return [_addNewOption, ...matches];
       },
-      displayStringForOption: (p) => p.name,
+      displayStringForOption: (p) => p.productName,
       onSelected: (p) {
-        row.itemController.text = p.name;
-        row.priceController.text = p.price.toString();
-        if (row.qtyController.text.trim().isEmpty) row.qtyController.text = '1';
-        _recalc();
+        if (p.productId == _addNewOption.productId) {
+          // RawAutocomplete already cleared the box (sentinel name is ''),
+          // so use the text the user had typed.
+          final typed = row.linkedName == null ? row.typed.trim() : '';
+          row.itemController.text = typed;
+          _openAddProducts(target: row, initialName: typed);
+          return;
+        }
+        _applyProductToRow(row, p);
       },
       fieldViewBuilder: (context, controller, focusNode, onFieldSubmitted) {
         return TextFormField(
           controller: controller,
           focusNode: focusNode,
           style: const TextStyle(fontSize: 12.5, color: kTextDark),
+          onChanged: (v) {
+            row.typed = v;
+            if (row.newProductId != null && v.trim() != (row.linkedName ?? '').trim()) {
+              setState(() {
+                row.newProductId = null;
+                row.linkedName = null;
+              });
+            } else {
+              setState(() {});
+            }
+          },
           decoration: const InputDecoration(
             hintText: 'Search item',
             hintStyle: TextStyle(color: kTextMute, fontSize: 12.5),
@@ -1242,14 +1458,15 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
         );
       },
       optionsViewBuilder: (context, onSelected, options) {
+        final typed = row.itemController.text.trim();
         return Align(
           alignment: Alignment.topLeft,
           child: Material(
             elevation: 4,
             borderRadius: BorderRadius.circular(6),
             child: Container(
-              width: cItem,
-              constraints: const BoxConstraints(maxHeight: 220),
+              width: 300,
+              constraints: const BoxConstraints(maxHeight: 280),
               decoration: BoxDecoration(
                 color: Colors.white,
                 border: Border.all(color: kBorder),
@@ -1261,19 +1478,63 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
                 itemCount: options.length,
                 itemBuilder: (context, index) {
                   final p = options.elementAt(index);
+                  if (p.productId == _addNewOption.productId) {
+                    return InkWell(
+                      onTap: () => onSelected(p),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFFEFF4FF),
+                          border: Border(bottom: BorderSide(color: kBorder)),
+                        ),
+                        child: Row(children: [
+                          const Icon(Icons.add_circle_rounded, size: 16, color: kBlue),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              typed.isEmpty || row.newProductId != null
+                                  ? 'Add new product'
+                                  : 'Add new product "$typed"',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12.5, color: kBlue, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ]),
+                      ),
+                    );
+                  }
                   return InkWell(
                     onTap: () => onSelected(p),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(p.name,
-                              style: const TextStyle(fontSize: 12.5, color: kTextDark, fontWeight: FontWeight.w600)),
-                          Text('Stock: ${p.quantity} · ₹${p.price.toStringAsFixed(0)}',
-                              style: const TextStyle(fontSize: 11, color: kTextMute)),
-                        ],
-                      ),
+                      child: Row(children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(p.productName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12.5, color: kTextDark, fontWeight: FontWeight.w600)),
+                              Text('${p.branch}${p.productCode.isEmpty ? '' : ' · ${p.productCode}'}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 10.5, color: kTextMute)),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                          Text('Stock: ${p.quantity}',
+                              style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: p.quantity <= 0 ? kRed : kGreen)),
+                          Text('₹${(p.purchaseCost > 0 ? p.purchaseCost : p.salePrice).toStringAsFixed(0)}',
+                              style: const TextStyle(fontSize: 11, color: kTextSub)),
+                        ]),
+                      ]),
                     ),
                   );
                 },
@@ -1295,12 +1556,16 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
             decoration: BoxDecoration(border: Border.all(color: kBorder), borderRadius: BorderRadius.circular(8)),
             padding: const EdgeInsets.all(12),
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              TextButton.icon(
-                onPressed: _addRow,
-                style: TextButton.styleFrom(padding: EdgeInsets.zero, alignment: Alignment.centerLeft),
-                icon: const Icon(Icons.add_rounded, size: 16, color: kBlue),
-                label: const Text('ADD ROW', style: TextStyle(color: kBlue, fontWeight: FontWeight.w700, fontSize: 12)),
-              ),
+              Row(children: [
+                TextButton.icon(
+                  onPressed: _addRow,
+                  style: TextButton.styleFrom(padding: EdgeInsets.zero, alignment: Alignment.centerLeft),
+                  icon: const Icon(Icons.add_rounded, size: 16, color: kBlue),
+                  label: const Text('ADD ROW', style: TextStyle(color: kBlue, fontWeight: FontWeight.w700, fontSize: 12)),
+                ),
+                const SizedBox(width: 12),
+                _addProductsButton(),
+              ]),
               const SizedBox(height: 10),
               const Divider(height: 1, color: kBorder),
               const SizedBox(height: 10),
@@ -1323,16 +1588,20 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
               width: _tableWidth,
               child: Row(children: [
                 SizedBox(
-                  width: cIcon + cItem,
-                  child: TextButton.icon(
-                    onPressed: _addRow,
-                    style: TextButton.styleFrom(padding: EdgeInsets.zero, alignment: Alignment.centerLeft),
-                    icon: const Icon(Icons.add_rounded, size: 16, color: kBlue),
-                    label: const Text('ADD ROW', style: TextStyle(color: kBlue, fontWeight: FontWeight.w700, fontSize: 12)),
-                  ),
+                  width: cIcon + cItem + cSerial,
+                  child: Row(children: [
+                    TextButton.icon(
+                      onPressed: _addRow,
+                      style: TextButton.styleFrom(padding: EdgeInsets.zero, alignment: Alignment.centerLeft),
+                      icon: const Icon(Icons.add_rounded, size: 16, color: kBlue),
+                      label: const Text('ADD ROW', style: TextStyle(color: kBlue, fontWeight: FontWeight.w700, fontSize: 12)),
+                    ),
+                    const SizedBox(width: 14),
+                    _addProductsButton(),
+                  ]),
                 ),
                 SizedBox(
-                  width: cSerial + cDesc,
+                  width: cDesc,
                   child: const Text('TOTAL', textAlign: TextAlign.right, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: kTextDark)),
                 ),
                 SizedBox(width: cQty, child: Text(_totalQty.toStringAsFixed(0), style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: kTextDark))),
@@ -1351,6 +1620,19 @@ class _AddPurchaseScreenState extends State<AddPurchaseScreen> {
       },
     );
   }
+
+  Widget _addProductsButton() => OutlinedButton.icon(
+    onPressed: () => _openAddProducts(),
+    style: OutlinedButton.styleFrom(
+      foregroundColor: kBlue,
+      side: const BorderSide(color: kBlue),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      visualDensity: VisualDensity.compact,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+    ),
+    icon: const Icon(Icons.inventory_2_outlined, size: 15),
+    label: const Text('ADD PRODUCTS', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+  );
 
   Widget _totalSummaryLine(String label, String value, {bool emphasize = false}) {
     return Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [

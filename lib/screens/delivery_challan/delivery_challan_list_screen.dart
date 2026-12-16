@@ -1,6 +1,5 @@
 // lib/screens/delivery_challan/delivery_challan_list_screen.dart
 import 'package:flutter/material.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:cda_inventory/models/delivery_challan.dart';
@@ -10,6 +9,7 @@ import 'package:cda_inventory/services/invoice_service.dart';
 import 'package:cda_inventory/shared/inventory_ui.dart';
 import 'add_delivery_challan_screen.dart';
 import 'delivery_challan_view_screen.dart';
+import 'package:cda_inventory/services/sales_export_service.dart';
 
 class DeliveryChallanListScreen extends StatefulWidget {
   const DeliveryChallanListScreen({super.key});
@@ -137,35 +137,55 @@ class _DeliveryChallanListScreenState extends State<DeliveryChallanListScreen> {
   }
 
   // ── Bulk export — all filtered challans as a single PDF report ─────────
+  // ── Export: real Excel (.xlsx) + PDF report — SalesExportService ─────
+  static const String _exportTitle = 'Delivery Challans';
+  static const List<String> _exportHeaders = ['Challan No', 'Customer', 'Date', 'Status', 'Amount'];
+  List<List<Object?>> get _exportRows => _filtered
+      .map((c) => <Object?>[
+    c.challanNo,
+    c.customer?.name.isNotEmpty == true ? c.customer!.name : 'Walk-in Customer',
+    c.challanDate,
+    c.status,
+    c.grandTotal,
+  ])
+      .toList();
+  List<MapEntry<String, String>> get _exportSummary => [MapEntry('Total Value', 'Rs. ${_totalAmount.toStringAsFixed(2)}'), MapEntry('Challans', '${_filtered.length}')];
+
+  Future<void> _exportExcel() async {
+    if (_filtered.isEmpty) {
+      showAppSnack(context, 'Nothing to export', isError: true);
+      return;
+    }
+    try {
+      await SalesExportService.excel(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        sumCols: const {4},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'Excel export failed: $e', isError: true);
+    }
+  }
+
   Future<void> _exportPdf() async {
     if (_filtered.isEmpty) {
       showAppSnack(context, 'Nothing to export', isError: true);
       return;
     }
-    final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          pw.Header(level: 0, text: 'Delivery Challan Report'),
-          pw.Table.fromTextArray(
-            headers: ['Challan No.', 'Customer', 'Date', 'Status', 'Amount'],
-            data: _filtered
-                .map((c) => [
-              c.challanNo,
-              c.customer?.name.isNotEmpty == true ? c.customer!.name : 'Walk-in Customer',
-              c.challanDate,
-              c.status,
-              c.grandTotal.toStringAsFixed(2),
-            ])
-                .toList(),
-          ),
-          pw.SizedBox(height: 16),
-          pw.Text('Total Value: Rs. ${_totalAmount.toStringAsFixed(2)}',
-              style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-        ],
-      ),
-    );
-    await Printing.sharePdf(bytes: await doc.save(), filename: 'delivery_challan_report.pdf');
+    try {
+      await SalesExportService.pdf(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        moneyCols: const {4},
+        sumCols: const {4},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      showAppSnack(context, 'PDF export failed: $e', isError: true);
+    }
   }
 
   Future<void> _convertToInvoice(DeliveryChallan c) async {
@@ -268,6 +288,7 @@ class _DeliveryChallanListScreenState extends State<DeliveryChallanListScreen> {
           const SizedBox(width: 6),
         ]
             : [
+          IconButton(icon: const Icon(Icons.grid_on_rounded, color: Color(0xFF1E9E48)), tooltip: 'Export to Excel', onPressed: _exportExcel),
           IconButton(icon: const Icon(Icons.picture_as_pdf_outlined), tooltip: 'Print / Export PDF', onPressed: _exportPdf),
           IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: () => _load(forceRefresh: true)),
         ],

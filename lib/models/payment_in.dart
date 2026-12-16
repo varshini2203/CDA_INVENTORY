@@ -37,6 +37,7 @@ class PaymentIn {
   final String? id;
   final String customerName;
   final String phone;
+  final String email;
   final double amount; // total amount received
   final String paymentMode; // one of kPaymentModes (see constants/payment_modes.dart)
   final String referenceNumber;
@@ -53,6 +54,7 @@ class PaymentIn {
     this.id,
     required this.customerName,
     this.phone = '',
+    this.email = '',
     required this.amount,
     required this.paymentMode,
     required this.referenceNumber,
@@ -72,6 +74,7 @@ class PaymentIn {
       id: doc.id,
       customerName: d['customer_name']?.toString() ?? '',
       phone: d['phone']?.toString() ?? '',
+      email: d['email']?.toString() ?? '',
       amount: (d['amount'] as num?)?.toDouble() ?? 0.0,
       paymentMode: d['payment_mode']?.toString() ?? '',
       referenceNumber: d['reference_number']?.toString() ?? '',
@@ -94,6 +97,7 @@ class PaymentIn {
   Map<String, dynamic> toFirestore() => {
     'customer_name': customerName,
     'phone': phone,
+    'email': email,
     'amount': amount,
     'payment_mode': paymentMode,
     'reference_number': referenceNumber,

@@ -8,13 +8,12 @@
 
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:cda_inventory/services/proforma_service.dart';
 import 'package:cda_inventory/services/proforma_pdf_service.dart';
 import 'package:cda_inventory/models/proforma_invoice.dart';
 import 'package:cda_inventory/screens/proforma/add_proforma_screen.dart';
+import 'package:cda_inventory/services/sales_export_service.dart';
 
 class ProformaListScreen extends StatefulWidget {
   const ProformaListScreen({super.key});
@@ -302,17 +301,31 @@ class _ProformaListScreenState extends State<ProformaListScreen> {
     await Printing.layoutPdf(onLayout: (format) => ProformaPdfService.generate(p));
   }
 
-  Future<void> _exportCsv() async {
+
+  // ── Export: real Excel (.xlsx) + PDF report — SalesExportService ─────
+  static const String _exportTitle = 'Proforma Invoices';
+  static const List<String> _exportHeaders = ['Date', 'Proforma No', 'Party Name', 'Amount', 'Status'];
+  List<List<Object?>> get _exportRows => _filtered
+      .map((p) => <Object?>[p.proformaDate, p.proformaNo, p.partyName, p.grandTotal, p.effectiveStatus])
+      .toList();
+  List<MapEntry<String, String>> get _exportSummary => [MapEntry('Total Proforma', 'Rs. ${_filtered.fold(0.0, (s, p) => s + p.grandTotal).toStringAsFixed(2)}'), MapEntry('Count', '${_filtered.length}')];
+
+  Future<void> _exportExcel() async {
     if (_filtered.isEmpty) {
       _showSnack('Nothing to export', isError: true);
       return;
     }
-    final buffer = StringBuffer();
-    buffer.writeln('Date,Proforma No,Party Name,Amount,Status');
-    for (final p in _filtered) {
-      buffer.writeln('${p.proformaDate},${p.proformaNo},${p.partyName},${p.grandTotal.toStringAsFixed(2)},${p.effectiveStatus}');
+    try {
+      await SalesExportService.excel(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        sumCols: const {3},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      _showSnack('Excel export failed: $e', isError: true);
     }
-    await Share.share(buffer.toString(), subject: 'Proforma Invoice Export (${_filtered.length})');
   }
 
   Future<void> _exportPdf() async {
@@ -320,23 +333,18 @@ class _ProformaListScreenState extends State<ProformaListScreen> {
       _showSnack('Nothing to export', isError: true);
       return;
     }
-    final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          pw.Header(level: 0, text: 'Proforma Invoice Report'),
-          pw.Table.fromTextArray(
-            headers: ['Date', 'Proforma No', 'Party Name', 'Amount', 'Status'],
-            data: _filtered
-                .map((p) => [p.proformaDate, p.proformaNo, p.partyName, p.grandTotal.toStringAsFixed(2), p.effectiveStatus])
-                .toList(),
-          ),
-          pw.SizedBox(height: 16),
-          pw.Text('Total Proforma: Rs. ${_totalProforma.toStringAsFixed(2)}', style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-        ],
-      ),
-    );
-    await Printing.sharePdf(bytes: await doc.save(), filename: 'proforma_invoice_report.pdf');
+    try {
+      await SalesExportService.pdf(
+        title: _exportTitle,
+        headers: _exportHeaders,
+        rows: _exportRows,
+        moneyCols: const {3},
+        sumCols: const {3},
+        summary: _exportSummary,
+      );
+    } catch (e) {
+      _showSnack('PDF export failed: $e', isError: true);
+    }
   }
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -397,13 +405,13 @@ class _ProformaListScreenState extends State<ProformaListScreen> {
             icon: const Icon(Icons.more_vert_rounded, color: kTextDark),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             onSelected: (v) {
-              if (v == 'csv') _exportCsv();
+              if (v == 'csv') _exportExcel();
               if (v == 'pdf') _exportPdf();
               if (v == 'refresh') _load(forceRefresh: true);
             },
             itemBuilder: (ctx) => const [
               PopupMenuItem(value: 'refresh', child: Text('Refresh')),
-              PopupMenuItem(value: 'csv', child: Text('Export as Excel/CSV')),
+              PopupMenuItem(value: 'csv', child: Text('Export as Excel')),
               PopupMenuItem(value: 'pdf', child: Text('Export as PDF')),
             ],
           ),
