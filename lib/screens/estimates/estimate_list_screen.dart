@@ -8,9 +8,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:cda_inventory/services/estimate_service.dart';
 import 'package:cda_inventory/services/estimate_pdf_service.dart';
 import 'package:cda_inventory/models/estimate.dart';
@@ -18,12 +16,39 @@ import 'package:cda_inventory/screens/estimates/add_estimate_screen.dart';
 import 'package:cda_inventory/screens/invoices/add_invoice_screen.dart';
 import 'package:cda_inventory/screens/purchases/add_purchase_screen.dart';
 import 'package:cda_inventory/widgets/common/sales_filters.dart';
+import 'package:cda_inventory/services/transaction_report_service.dart';
+import 'package:cda_inventory/services/excel_export_service.dart';
+import 'package:cda_inventory/services/pdf_export_service.dart';
 
 class EstimateListScreen extends StatefulWidget {
   const EstimateListScreen({super.key});
 
   @override
   State<EstimateListScreen> createState() => _EstimateListScreenState();
+}
+
+/// Sort options for the Transactions list (Sort / Analyze button).
+enum _EstSort { dateNew, dateOld, amountHigh, amountLow, refNo, party, status }
+
+extension _EstSortLabel on _EstSort {
+  String get label {
+    switch (this) {
+      case _EstSort.dateNew:
+        return 'Date: Newest first';
+      case _EstSort.dateOld:
+        return 'Date: Oldest first';
+      case _EstSort.amountHigh:
+        return 'Amount: High to Low';
+      case _EstSort.amountLow:
+        return 'Amount: Low to High';
+      case _EstSort.refNo:
+        return 'Reference No';
+      case _EstSort.party:
+        return 'Party Name A-Z';
+      case _EstSort.status:
+        return 'Status';
+    }
+  }
 }
 
 class _EstimateListScreenState extends State<EstimateListScreen> {
@@ -38,6 +63,8 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   bool _showSearchBar = false;
+  _EstSort _sortBy = _EstSort.dateNew;
+  bool _exporting = false;
 
   // ── Filters: "This Month / Pick a date / All Firms / All Users" row,
   //    mirroring the reference design exactly ───────────────────────────
@@ -116,11 +143,18 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
   }
 
   void _applySortAndFilter() {
-    final query = _searchController.text.toLowerCase();
+    final query = _searchController.text.trim().toLowerCase();
     final filtered = _allEstimates.where((est) {
       final matchesQuery = query.isEmpty ||
           est.referenceNo.toLowerCase().contains(query) ||
-          est.partyName.toLowerCase().contains(query);
+          est.partyName.toLowerCase().contains(query) ||
+          (est.customer?.name ?? '').toLowerCase().contains(query) ||
+          (est.partyPhone ?? est.customer?.phone ?? '').toLowerCase().contains(query) ||
+          est.effectiveStatus.toLowerCase().contains(query) ||
+          est.grandTotal.toStringAsFixed(2).contains(query) ||
+          est.lineItems.any((li) =>
+          li.description.toLowerCase().contains(query) ||
+              li.serialNumbers.any((sn) => sn.toLowerCase().contains(query)));
       final matchesStatus = _statusFilter == kFilterAll || est.effectiveStatus == _statusFilter;
       final matchesBranch = SalesFilterData.branchMatches(_branchFilter, est.branch);
       final matchesUser   = SalesFilterData.userMatches(_userFilter, est.partyName);
@@ -128,10 +162,34 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
 
       return matchesQuery && matchesStatus && matchesBranch && matchesUser && matchesDate;
     }).toList()
-      ..sort((a, b) => (b.estimateDateTime ?? DateTime(2000))
-          .compareTo(a.estimateDateTime ?? DateTime(2000)));
+      ..sort(_compare);
 
     setState(() => _filteredEstimates = filtered);
+  }
+
+  int _compare(Estimate a, Estimate b) {
+    final da = a.estimateDateTime ?? DateTime(2000);
+    final db = b.estimateDateTime ?? DateTime(2000);
+    switch (_sortBy) {
+      case _EstSort.dateNew:
+        return db.compareTo(da);
+      case _EstSort.dateOld:
+        return da.compareTo(db);
+      case _EstSort.amountHigh:
+        return b.grandTotal.compareTo(a.grandTotal);
+      case _EstSort.amountLow:
+        return a.grandTotal.compareTo(b.grandTotal);
+      case _EstSort.refNo:
+        final na = int.tryParse(a.referenceNo.trim());
+        final nb = int.tryParse(b.referenceNo.trim());
+        if (na != null && nb != null) return na.compareTo(nb);
+        return a.referenceNo.compareTo(b.referenceNo);
+      case _EstSort.party:
+        return a.partyName.toLowerCase().compareTo(b.partyName.toLowerCase());
+      case _EstSort.status:
+        final c = a.effectiveStatus.compareTo(b.effectiveStatus);
+        return c != 0 ? c : db.compareTo(da);
+    }
   }
 
   void _clearFilters() {
@@ -304,53 +362,123 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
     }
   }
 
-  // ── Export (bulk) ─────────────────────────────────────────────────────
-  Future<void> _exportCsv() async {
-    if (_filteredEstimates.isEmpty) {
-      _showSnack('Nothing to export', isError: true);
-      return;
+  // ── Export (bulk) — themed Estimate report (summary, bill-wise,
+  //    item-wise with serial numbers) as Excel / PDF / Print ─────────────
+  (DateTime, DateTime) _reportPeriod() {
+    if (_dateRangeFilter != null) {
+      return (_dateRangeFilter!.start, _dateRangeFilter!.end);
     }
-    final buffer = StringBuffer();
-    buffer.writeln('Date,Reference No,Party Name,Amount,Balance,Status');
-    for (final e in _filteredEstimates) {
-      buffer.writeln(
-        '${e.estimateDate},${e.referenceNo},${e.partyName},'
-            '${e.grandTotal.toStringAsFixed(2)},${e.balanceDue.toStringAsFixed(2)},${e.effectiveStatus}',
-      );
-    }
-    await Share.share(buffer.toString(), subject: 'Estimate/Quotation Export (${_filteredEstimates.length})');
+    final dates = _filteredEstimates
+        .map((e) => e.estimateDateTime)
+        .whereType<DateTime>()
+        .toList()
+      ..sort();
+    final now = DateTime.now();
+    return dates.isEmpty ? (now, now) : (dates.first, dates.last);
   }
 
-  Future<void> _exportPdf() async {
+  TxnReport _buildReport() {
+    final (from, to) = _reportPeriod();
+    return TransactionReportService.buildEstimate(_filteredEstimates, from, to);
+  }
+
+  Future<void> _exportExcel() async {
     if (_filteredEstimates.isEmpty) {
       _showSnack('Nothing to export', isError: true);
       return;
     }
-    final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
-        build: (context) => [
-          pw.Header(level: 0, text: 'Estimate / Quotation Report'),
-          pw.Table.fromTextArray(
-            headers: ['Date', 'Reference no', 'Party Name', 'Amount', 'Balance', 'Status'],
-            data: _filteredEstimates
-                .map((e) => [
-              e.estimateDate,
-              e.referenceNo,
-              e.partyName,
-              e.grandTotal.toStringAsFixed(2),
-              e.balanceDue.toStringAsFixed(2),
-              e.effectiveStatus,
-            ])
-                .toList(),
-          ),
-          pw.SizedBox(height: 16),
-          pw.Text('Total Quotations: Rs. ${_totalQuotations.toStringAsFixed(2)}',
-              style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
-        ],
+    setState(() => _exporting = true);
+    try {
+      final r = _buildReport();
+      final bytes = TransactionReportService.toExcel(r);
+      await ExcelExportService.download(
+          bytes, TransactionReportService.fileName(r.type, r.from, r.to, 'xlsx'));
+      _showSnack('Excel exported (${_filteredEstimates.length} estimates)');
+    } catch (e) {
+      _showSnack('Excel export failed: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  /// [print] = open the print dialog; otherwise download the PDF.
+  Future<void> _exportPdf({bool print = false}) async {
+    if (_filteredEstimates.isEmpty) {
+      _showSnack('Nothing to export', isError: true);
+      return;
+    }
+    setState(() => _exporting = true);
+    try {
+      final r = _buildReport();
+      final bytes = await TransactionReportService.toPdf(r);
+      final name = TransactionReportService.fileName(r.type, r.from, r.to, 'pdf');
+      if (print) {
+        await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
+      } else {
+        await PdfExportService.download(bytes, name);
+        _showSnack('PDF exported (${_filteredEstimates.length} estimates)');
+      }
+    } catch (e) {
+      _showSnack('PDF export failed: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Widget _printMenu({double size = 20}) => PopupMenuButton<bool>(
+    tooltip: 'Print / Export PDF',
+    enabled: !_exporting,
+    color: Colors.white,
+    icon: _exporting
+        ? const SizedBox(
+        width: 18,
+        height: 18,
+        child: CircularProgressIndicator(strokeWidth: 2, color: kTextSub))
+        : Icon(Icons.print_rounded, size: size, color: kTextSub),
+    onSelected: (print) => _exportPdf(print: print),
+    itemBuilder: (_) => const [
+      PopupMenuItem(
+        value: true,
+        child: Row(children: [
+          Icon(Icons.print_rounded, size: 19, color: kTextDark),
+          SizedBox(width: 10),
+          Text('Print', style: TextStyle(color: kTextDark, fontSize: 14)),
+        ]),
+      ),
+      PopupMenuItem(
+        value: false,
+        child: Row(children: [
+          Icon(Icons.picture_as_pdf_rounded, size: 19, color: kRed),
+          SizedBox(width: 10),
+          Text('Export PDF', style: TextStyle(color: kTextDark, fontSize: 14)),
+        ]),
+      ),
+    ],
+  );
+
+  // ── Sort / Analyze sheet ─────────────────────────────────────────────
+  Future<void> _openAnalyze() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+      builder: (_) => _EstimateAnalyzeSheet(
+        estimates: _filteredEstimates,
+        sortBy: _sortBy,
+        money: _money2,
+        onSort: (v) {
+          setState(() => _sortBy = v);
+          _applySortAndFilter();
+        },
       ),
     );
-    await Printing.sharePdf(bytes: await doc.save(), filename: 'estimate_quotation_report.pdf');
+  }
+
+  void _openSearch() {
+    setState(() => _showSearchBar = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _searchFocusNode.requestFocus());
   }
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -553,11 +681,7 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
           ),
         ),
         const SizedBox(width: 6),
-        IconButton(
-          tooltip: 'Print',
-          icon: const Icon(Icons.print_rounded, color: kTextSub),
-          onPressed: _exportPdf,
-        ),
+        _printMenu(size: 24),
       ],
     );
   }
@@ -566,11 +690,17 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
     final selected = await showMenu<String>(
       context: context,
       position: const RelativeRect.fromLTRB(1000, 80, 12, 0),
+      color: Colors.white,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       items: const [
-        PopupMenuItem(value: 'estimate', child: Text('Add Estimate')),
-        PopupMenuItem(value: 'sale', child: Text('Add Sale')),
-        PopupMenuItem(value: 'purchase', child: Text('Add Purchase')),
+        PopupMenuItem(
+            value: 'estimate',
+            child: Text('Add Estimate', style: TextStyle(color: kTextDark))),
+        PopupMenuItem(
+            value: 'sale', child: Text('Add Sale', style: TextStyle(color: kTextDark))),
+        PopupMenuItem(
+            value: 'purchase',
+            child: Text('Add Purchase', style: TextStyle(color: kTextDark))),
       ],
     );
     if (selected == 'estimate') _navigateToAddEstimate();
@@ -583,7 +713,7 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
     return Row(
       children: [
         InkWell(
-          onTap: () {},
+          onTap: _showStatusMenu, // filter Open / Converted / Expired
           borderRadius: BorderRadius.circular(8),
           child: Row(children: const [
             Text('Estimate/Quotation',
@@ -804,30 +934,42 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
     return Row(
       children: [
         const Text('Transactions', style: TextStyle(color: kTextDark, fontSize: 15, fontWeight: FontWeight.w700)),
+        const SizedBox(width: 8),
+        Text('(${_filteredEstimates.length})',
+            style: const TextStyle(color: kTextMute, fontSize: 13)),
+        if (_sortBy != _EstSort.dateNew) ...[
+          const SizedBox(width: 10),
+          Chip(
+            visualDensity: VisualDensity.compact,
+            backgroundColor: kBlue.withValues(alpha: 0.08),
+            side: BorderSide(color: kBlue.withValues(alpha: 0.3)),
+            label: Text('Sorted: ${_sortBy.label}',
+                style: const TextStyle(fontSize: 11.5, color: kBlue)),
+            onDeleted: () {
+              setState(() => _sortBy = _EstSort.dateNew);
+              _applySortAndFilter();
+            },
+            deleteIconColor: kBlue,
+          ),
+        ],
         const Spacer(),
         IconButton(
           tooltip: 'Search',
           icon: const Icon(Icons.search_rounded, size: 20, color: kTextSub),
-          onPressed: () {
-            setState(() => _showSearchBar = true);
-            WidgetsBinding.instance.addPostFrameCallback((_) => _searchFocusNode.requestFocus());
-          },
+          onPressed: _openSearch,
         ),
         IconButton(
           tooltip: 'Sort / Analyze',
-          icon: const Icon(Icons.bar_chart_rounded, size: 20, color: kTextSub),
-          onPressed: () {},
+          icon: Icon(Icons.bar_chart_rounded,
+              size: 20, color: _sortBy == _EstSort.dateNew ? kTextSub : kBlue),
+          onPressed: _openAnalyze,
         ),
         IconButton(
           tooltip: 'Export to Excel',
           icon: const Icon(Icons.grid_on_rounded, size: 20, color: kGreen),
-          onPressed: _exportCsv,
+          onPressed: _exporting ? null : _exportExcel,
         ),
-        IconButton(
-          tooltip: 'Print / Export PDF',
-          icon: const Icon(Icons.print_rounded, size: 20, color: kTextSub),
-          onPressed: _exportPdf,
-        ),
+        _printMenu(),
       ],
     );
   }
@@ -1122,5 +1264,232 @@ class _EstimateTable extends StatelessWidget {
       ],
     );
     if (selected == 'invoice') onConvert(est);
+  }
+}
+// ═══════════════════════════════════════════════════════════════════════════
+//  SORT / ANALYZE SHEET — sort the list + quick analysis of what is shown
+// ═══════════════════════════════════════════════════════════════════════════
+
+class _EstimateAnalyzeSheet extends StatefulWidget {
+  const _EstimateAnalyzeSheet({
+    required this.estimates,
+    required this.sortBy,
+    required this.money,
+    required this.onSort,
+  });
+
+  final List<Estimate> estimates;
+  final _EstSort sortBy;
+  final NumberFormat money;
+  final ValueChanged<_EstSort> onSort;
+
+  @override
+  State<_EstimateAnalyzeSheet> createState() => _EstimateAnalyzeSheetState();
+}
+
+class _EstimateAnalyzeSheetState extends State<_EstimateAnalyzeSheet> {
+  static const Color _navy = Color(0xFF0A1628);
+  static const Color _blue = Color(0xFF2F6FE4);
+  static const Color _green = Color(0xFF00B894);
+  static const Color _amber = Color(0xFFE08E00);
+  static const Color _red = Color(0xFFE94D5F);
+  static const Color _purple = Color(0xFF7B4FD6);
+
+  late _EstSort _sort = widget.sortBy;
+
+  Widget _title(String t) => Padding(
+    padding: const EdgeInsets.only(top: 16, bottom: 8),
+    child: Text(t,
+        style: const TextStyle(color: _navy, fontSize: 14, fontWeight: FontWeight.w800)),
+  );
+
+  Widget _stat(String label, String value, Color c) => Expanded(
+    child: Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: c.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: c.withValues(alpha: 0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label,
+              style: TextStyle(
+                  fontSize: 11.5, color: Colors.grey.shade700, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 3),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(value,
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: c)),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _bars(List<MapEntry<String, double>> rows, Color color) {
+    if (rows.isEmpty) return Text('No data', style: TextStyle(color: Colors.grey.shade600));
+    final max = rows.map((e) => e.value).fold<double>(0, (a, b) => b > a ? b : a);
+    return Column(
+      children: [
+        for (final e in rows)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 150,
+                  child: Text(e.key,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12.5, color: Colors.black87)),
+                ),
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: max <= 0 ? 0 : e.value / max,
+                      minHeight: 10,
+                      color: color,
+                      backgroundColor: color.withValues(alpha: 0.12),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 110,
+                  child: Text(widget.money.format(e.value),
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(
+                          fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.black87)),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final list = widget.estimates;
+    double total = 0, converted = 0, open = 0, expired = 0;
+    var nConv = 0, nOpen = 0, nExp = 0;
+    final byParty = <String, double>{};
+    for (final e in list) {
+      total += e.grandTotal;
+      switch (e.effectiveStatus) {
+        case 'Converted':
+          converted += e.grandTotal;
+          nConv++;
+          break;
+        case 'Expired':
+          expired += e.grandTotal;
+          nExp++;
+          break;
+        default:
+          open += e.grandTotal;
+          nOpen++;
+      }
+      final p = e.partyName.trim().isEmpty ? '-' : e.partyName.trim();
+      byParty[p] = (byParty[p] ?? 0) + e.grandTotal;
+    }
+    final parties = (byParty.entries.toList()..sort((a, b) => b.value.compareTo(a.value)))
+        .take(5)
+        .toList();
+    final convRate = list.isEmpty ? 0.0 : nConv * 100 / list.length;
+    final avg = list.isEmpty ? 0.0 : total / list.length;
+
+    return DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.8,
+      maxChildSize: 0.95,
+      minChildSize: 0.4,
+      builder: (context, scroll) => ListView(
+        controller: scroll,
+        padding: const EdgeInsets.fromLTRB(18, 10, 18, 24),
+        children: [
+          Center(
+            child: Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                  color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Icon(Icons.bar_chart_rounded, color: _navy),
+              const SizedBox(width: 8),
+              const Text('Sort & Analyze',
+                  style: TextStyle(color: _navy, fontSize: 18, fontWeight: FontWeight.w800)),
+              const Spacer(),
+              IconButton(
+                icon: const Icon(Icons.close_rounded, color: Colors.black54),
+                onPressed: () => Navigator.pop(context),
+              ),
+            ],
+          ),
+          Text('Based on the ${list.length} estimates shown (search and filters applied)',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+          _title('Sort by'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final s in _EstSort.values)
+                ChoiceChip(
+                  label: Text(s.label,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: _sort == s ? Colors.white : Colors.black87)),
+                  selected: _sort == s,
+                  selectedColor: _navy,
+                  backgroundColor: Colors.grey.shade100,
+                  showCheckmark: false,
+                  onSelected: (_) {
+                    setState(() => _sort = s);
+                    widget.onSort(s);
+                  },
+                ),
+            ],
+          ),
+          _title('Summary'),
+          Row(children: [
+            _stat('Estimates', '${list.length}', _navy),
+            const SizedBox(width: 8),
+            _stat('Total Quoted', widget.money.format(total), _blue),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            _stat('Converted ($nConv)', widget.money.format(converted), _green),
+            const SizedBox(width: 8),
+            _stat('Open ($nOpen)', widget.money.format(open), _amber),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            _stat('Expired ($nExp)', widget.money.format(expired), _red),
+            const SizedBox(width: 8),
+            _stat('Conversion Rate', '${convRate.toStringAsFixed(1)}%', _purple),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            _stat('Average Estimate', widget.money.format(avg), _blue),
+          ]),
+          _title('Amount by Status'),
+          _bars([
+            MapEntry('Open', open),
+            MapEntry('Converted', converted),
+            MapEntry('Expired', expired),
+          ].where((e) => e.value > 0).toList(), _amber),
+          _title('Top 5 Customers'),
+          _bars(parties, _green),
+        ],
+      ),
+    );
   }
 }
