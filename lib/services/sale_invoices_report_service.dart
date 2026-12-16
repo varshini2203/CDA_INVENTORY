@@ -54,6 +54,14 @@ class SaleInvoicesReportService {
     return '${i.lineItems.length} items';
   }
 
+  // Cancelled invoices are listed but not counted in any total (same as the
+  // Total Sales card on the screen).
+  static bool _isCancelled(Invoice i) => i.status == 'Cancelled';
+  static List<Invoice> _counted(List<Invoice> list) =>
+      list.where((i) => !_isCancelled(i)).toList();
+  static String _statusOf(Invoice i) =>
+      _isCancelled(i) ? 'Cancelled' : i.effectiveStatus;
+
   static const List<String> _cols = [
     '#', 'Date', 'Invoice No', 'Party Name', 'Phone', 'Items',
     'Payment Mode', 'Amount', 'Received', 'Balance', 'Status',
@@ -75,14 +83,16 @@ class SaleInvoicesReportService {
     i.displayAmount,
     i.amountPaid,
     i.balanceDue,
-    i.effectiveStatus,
+    _statusOf(i),
   ];
 
   /// Summary numbers shown on top of both files.
   static Map<String, String> summary(List<Invoice> list) {
     double total = 0, recv = 0, bal = 0;
     var paid = 0, pending = 0, overdue = 0;
-    for (final i in list) {
+    final counted = _counted(list);
+    final cancelled = list.length - counted.length;
+    for (final i in counted) {
       total += i.displayAmount;
       recv += i.amountPaid;
       bal += i.balanceDue;
@@ -98,7 +108,8 @@ class SaleInvoicesReportService {
       }
     }
     return {
-      'Invoices': '${list.length}',
+      'Invoices': '${counted.length}',
+      if (cancelled > 0) 'Cancelled (not counted)': '$cancelled',
       'Total Sales': _money.format(total),
       'Received': _money.format(recv),
       'Balance Due': _money.format(bal),
@@ -109,7 +120,7 @@ class SaleInvoicesReportService {
   /// Total amount per payment mode, biggest first.
   static List<MapEntry<String, double>> byPaymentMode(List<Invoice> list) {
     final m = <String, double>{};
-    for (final i in list) {
+    for (final i in _counted(list)) {
       final k = paymentOf(i);
       m[k] = (m[k] ?? 0) + i.displayAmount;
     }
@@ -183,9 +194,11 @@ class SaleInvoicesReportService {
       for (var c = 0; c < data.length; c++) {
         put(sh, c, row, data[c]);
       }
-      total += list[i].displayAmount;
-      recv += list[i].amountPaid;
-      bal += list[i].balanceDue;
+      if (!_isCancelled(list[i])) {
+        total += list[i].displayAmount;
+        recv += list[i].amountPaid;
+        bal += list[i].balanceDue;
+      }
       row++;
     }
     final totals = <int, Object>{3: 'TOTAL', 7: total, 8: recv, 9: bal};
@@ -226,7 +239,13 @@ class SaleInvoicesReportService {
   }
 
   static PdfColor _statusColor(String s) =>
-      s == 'Paid' ? _green : (s == 'Overdue' ? _red : _amber);
+      s == 'Paid'
+          ? _green
+          : s == 'Overdue'
+          ? _red
+          : s == 'Cancelled'
+          ? _muted
+          : _amber;
 
   static Future<Uint8List> toPdf(List<Invoice> list, {required String filters}) async {
     final logo = await _logo();
@@ -235,7 +254,7 @@ class SaleInvoicesReportService {
     final modes = byPaymentMode(list);
 
     double total = 0, recv = 0, bal = 0;
-    for (final i in list) {
+    for (final i in _counted(list)) {
       total += i.displayAmount;
       recv += i.amountPaid;
       bal += i.balanceDue;
@@ -272,7 +291,7 @@ class SaleInvoicesReportService {
         for (var i = 0; i < list.length; i++)
               () {
             final data = _row(i, list[i]);
-            final st = list[i].effectiveStatus;
+            final st = _statusOf(list[i]);
             return pw.TableRow(
               decoration: i.isOdd ? const pw.BoxDecoration(color: _sky) : null,
               children: [
@@ -386,10 +405,11 @@ class SaleInvoicesReportService {
               pw.Expanded(
                 child: pw.Container(
                   padding: const pw.EdgeInsets.all(8),
-                  decoration: pw.BoxDecoration(
+                  decoration: const pw.BoxDecoration(
                     color: _sky,
-                    border: const pw.Border(left: pw.BorderSide(color: _blue, width: 3)),
-                    borderRadius: pw.BorderRadius.circular(3),
+                    // No borderRadius: the pdf package rejects it on a
+                    // one-sided border.
+                    border: pw.Border(left: pw.BorderSide(color: _blue, width: 3)),
                   ),
                   child: pw.Column(
                     crossAxisAlignment: pw.CrossAxisAlignment.start,

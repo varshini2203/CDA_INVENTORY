@@ -1339,7 +1339,9 @@ class _AnalyzeSheetState extends State<_AnalyzeSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final list = widget.invoices;
+    // Cancelled invoices are not counted (same as the Total Sales card).
+    final list = widget.invoices.where((i) => i.status != 'Cancelled').toList();
+    final cancelled = widget.invoices.length - list.length;
     double total = 0, recv = 0, bal = 0;
     var paid = 0, pending = 0, overdue = 0;
     final byMode = <String, double>{};
@@ -1402,7 +1404,9 @@ class _AnalyzeSheetState extends State<_AnalyzeSheet> {
               ),
             ],
           ),
-          Text('Based on the ${list.length} invoices shown (search and filters applied)',
+          Text(
+              'Based on the ${widget.invoices.length} invoices shown (search and filters applied)'
+                  '${cancelled > 0 ? ', $cancelled cancelled not counted' : ''}',
               style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
 
           _title('Sort by'),

@@ -89,7 +89,16 @@ class PaymentOutService {
   // ── UPDATE payment out ──────────────────────────────────────────────────────
   static Future<Map<String, dynamic>> updatePaymentOut(String id, PaymentOut payment) async {
     try {
-      await _col.doc(id).update(payment.toFirestore());
+      // toFirestore() leaves out null attachment fields, so a removed
+      // attachment has to be deleted explicitly.
+      final data = payment.toFirestore();
+      if (payment.attachmentName == null) {
+        data['attachment_name'] = FieldValue.delete();
+      }
+      if (payment.attachmentBase64 == null) {
+        data['attachment_base64'] = FieldValue.delete();
+      }
+      await _col.doc(id).update(data);
       clearCache();
       ActivityLogService.logAction(
         'Updated payment-out for ${payment.vendorName}',
