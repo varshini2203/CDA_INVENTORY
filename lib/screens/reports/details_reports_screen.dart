@@ -28,6 +28,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:excel/excel.dart' as xl;
 import 'package:flutter/material.dart';
+import 'package:cda_inventory/widgets/reports/simple_date_picker.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
@@ -53,6 +54,16 @@ import 'package:cda_inventory/services/customer_service.dart';
 import 'package:cda_inventory/services/estimate_service.dart';
 import 'package:cda_inventory/services/excel_export_service.dart'
     show ExcelExportService;
+import 'package:cda_inventory/screens/reports/bank_statement_panel.dart';
+import 'package:cda_inventory/screens/reports/uploaded_report_panel.dart';
+import 'package:cda_inventory/screens/reports/vyapar_item_reports.dart';
+import 'package:cda_inventory/screens/reports/expense_report_views.dart';
+import 'package:cda_inventory/screens/reports/loan_statement_view.dart';
+import 'package:cda_inventory/screens/reports/order_report_views.dart';
+import 'package:cda_inventory/screens/expenses/add_expense_screen.dart';
+import 'package:cda_inventory/services/expense_service.dart';
+import 'package:cda_inventory/screens/reports/tax_report_view.dart';
+import 'package:intl/intl.dart' show DateFormat;
 import 'package:cda_inventory/services/inventory_service.dart';
 import 'package:cda_inventory/services/invoice_service.dart';
 import 'package:cda_inventory/services/new_product_service.dart';
@@ -138,6 +149,7 @@ const List<_RDef> _reports = [
   _RDef('stocksummary', 'Stock summary', _gItem, Icons.warehouse_rounded, dated: false, stockSource: true),
   _RDef('itemparty', 'Item Report By Party', _gItem, Icons.person_pin_rounded, picker: _Picker.item),
   _RDef('itempnl', 'Item Wise Profit And Loss', _gItem, Icons.stacked_line_chart_rounded, sales: true),
+  _RDef('catpnl', 'Item Category Wise Profit & Loss', _gItem, Icons.pie_chart_outline_rounded, sales: true),
   _RDef('lowstock', 'Low Stock Summary', _gItem, Icons.report_problem_rounded, dated: false, stockSource: true),
   _RDef('stockdetail', 'Stock Detail', _gItem, Icons.view_list_rounded),
   _RDef('itemdetail', 'Item Detail', _gItem, Icons.manage_search_rounded, picker: _Picker.item),
@@ -269,7 +281,22 @@ class _Out {
   });
 }
 
-enum _Quick { today, thisMonth, lastMonth, thisQuarter, thisYear, all, custom }
+enum _Quick {
+  today,
+  yesterday,
+  thisWeek,
+  lastWeek,
+  thisMonth,
+  lastMonth,
+  thisQuarter,
+  lastQuarter,
+  thisYear,
+  lastYear,
+  thisFinYear,
+  lastFinYear,
+  all,
+  custom,
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Screen
@@ -346,10 +373,10 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     if (widget.initialRange != null) {
       _from = _day(widget.initialRange!.start);
       _to = _day(widget.initialRange!.end);
-      _quick = _Quick.custom;
+      _quick = _matchQuick();
     } else {
       _from = DateTime(now.year, now.month, 1);
-      _to = _day(now);
+      _to = DateTime(now.year, now.month + 1, 0); // whole month like Vyapar
     }
     _branch = normalizeBranch(widget.initialBranch);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -853,6 +880,8 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
         return _rItemParty();
       case 'itempnl':
         return _rItemPnl();
+      case 'catpnl':
+        return _rCategoryPnl();
       case 'lowstock':
         return _rLowStock();
       case 'stockdetail':
@@ -1746,6 +1775,62 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
       numCols: {1, 2, 3, 4, 5, 6},
       rows: rows,
       summary: [MapEntry('Items', '${keys.length}'), MapEntry('Profit', _money(tp))],
+    );
+  }
+
+  /// Item Category Wise Profit & Loss: sale (without tax) minus the cost of
+  /// the sold items, grouped by the item's category from New Products.
+  _Out _rCategoryPnl() {
+    final m = <String, List<double>>{}; // saleQty, saleTaxable, cost, purQty, purTaxable
+    final items = <String, Set<String>>{};
+    for (final l in _rangeLines) {
+      final c = _categoryOf(l);
+      items.putIfAbsent(c, () => <String>{}).add(_k(l.name));
+      final v = m.putIfAbsent(c, () => [0, 0, 0, 0, 0]);
+      if (l.isSale) {
+        v[0] += l.qty;
+        v[1] += l.taxable;
+        v[2] += l.qty * _unitCost(l);
+      } else {
+        v[3] += l.qty;
+        v[4] += l.taxable;
+      }
+    }
+    final keys = m.keys.toList()..sort((a, b) => (m[b]![1] - m[b]![2]).compareTo(m[a]![1] - m[a]![2]));
+    double ts = 0, tc = 0, tp = 0;
+    final rows = keys.map((k) {
+      final v = m[k]!;
+      final p = v[1] - v[2];
+      final margin = v[1] > 0 ? p / v[1] * 100 : 0.0;
+      ts += v[1];
+      tc += v[2];
+      tp += p;
+      return [
+        k,
+        '${items[k]!.length}',
+        _qty(v[0]),
+        _money(v[1]),
+        _money(v[2]),
+        _money(p),
+        '${margin.toStringAsFixed(1)}%',
+        _qty(v[3]),
+        _money(v[4]),
+      ];
+    }).toList();
+    return _Out(
+      cols: [
+        'Item Category', 'Items', 'Sale Qty', 'Sale (w/o tax)', 'Cost of Sold', 'Profit / Loss', 'Margin',
+        'Purchase Qty', 'Purchase (w/o tax)',
+      ],
+      numCols: {1, 2, 3, 4, 5, 6, 7, 8},
+      rows: rows,
+      summary: [
+        MapEntry('Categories', '${keys.length}'),
+        MapEntry('Sale', _money(ts)),
+        MapEntry('Cost', _money(tc)),
+        MapEntry(tp < 0 ? 'Loss' : 'Profit', _money(tp)),
+      ],
+      note: 'Category comes from New Products. Items not in New Products show as Uncategorised.',
     );
   }
 
@@ -2715,42 +2800,54 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
   // ═══════════════════════════════════════════════════════════════════════
   // FILTER ACTIONS
   // ═══════════════════════════════════════════════════════════════════════
-  void _setQuick(_Quick q) {
+  /// Vyapar-style periods. Month / quarter / year always run from their
+  /// first day to their LAST day (e.g. This Month = 01/12/2026 – 31/12/2026).
+  ({DateTime from, DateTime to}) _rangeOf(_Quick q) {
     final now = DateTime.now();
     final today = _day(now);
+    final qs = ((now.month - 1) ~/ 3) * 3 + 1; // first month of this quarter
+    final fy = now.month >= 4 ? now.year : now.year - 1; // financial year start (1 Apr)
+    final monday = today.subtract(Duration(days: today.weekday - 1));
+    switch (q) {
+      case _Quick.today:
+        return (from: today, to: today);
+      case _Quick.yesterday:
+        final y = today.subtract(const Duration(days: 1));
+        return (from: y, to: y);
+      case _Quick.thisWeek:
+        return (from: monday, to: monday.add(const Duration(days: 6)));
+      case _Quick.lastWeek:
+        final lm = monday.subtract(const Duration(days: 7));
+        return (from: lm, to: lm.add(const Duration(days: 6)));
+      case _Quick.thisMonth:
+        return (from: DateTime(now.year, now.month, 1), to: DateTime(now.year, now.month + 1, 0));
+      case _Quick.lastMonth:
+        return (from: DateTime(now.year, now.month - 1, 1), to: DateTime(now.year, now.month, 0));
+      case _Quick.thisQuarter:
+        return (from: DateTime(now.year, qs, 1), to: DateTime(now.year, qs + 3, 0));
+      case _Quick.lastQuarter:
+        return (from: DateTime(now.year, qs - 3, 1), to: DateTime(now.year, qs, 0));
+      case _Quick.thisYear:
+        return (from: DateTime(now.year, 1, 1), to: DateTime(now.year, 12, 31));
+      case _Quick.lastYear:
+        return (from: DateTime(now.year - 1, 1, 1), to: DateTime(now.year - 1, 12, 31));
+      case _Quick.thisFinYear:
+        return (from: DateTime(fy, 4, 1), to: DateTime(fy + 1, 3, 31));
+      case _Quick.lastFinYear:
+        return (from: DateTime(fy - 1, 4, 1), to: DateTime(fy, 3, 31));
+      case _Quick.all:
+        return (from: DateTime(2000, 1, 1), to: DateTime(now.year + 1, 12, 31));
+      case _Quick.custom:
+        return (from: _from, to: _to);
+    }
+  }
+
+  void _setQuick(_Quick q) {
+    final r = _rangeOf(q);
     setState(() {
       _quick = q;
-      switch (q) {
-        case _Quick.today:
-          _from = today;
-          _to = today;
-          break;
-        case _Quick.thisMonth:
-          _from = DateTime(now.year, now.month, 1);
-          _to = today;
-          break;
-        case _Quick.lastMonth:
-          _from = DateTime(now.year, now.month - 1, 1);
-          _to = DateTime(now.year, now.month, 0);
-          break;
-        case _Quick.thisQuarter:
-          final qs = ((now.month - 1) ~/ 3) * 3 + 1;
-          _from = DateTime(now.year, qs, 1);
-          _to = today;
-          break;
-        case _Quick.thisYear:
-        // Indian financial year: 1 Apr – 31 Mar
-          final fyStart = now.month >= 4 ? now.year : now.year - 1;
-          _from = DateTime(fyStart, 4, 1);
-          _to = today;
-          break;
-        case _Quick.all:
-          _from = DateTime(2000, 1, 1);
-          _to = DateTime(now.year + 1, 12, 31);
-          break;
-        case _Quick.custom:
-          break;
-      }
+      _from = _day(r.from);
+      _to = _day(r.to);
     });
   }
 
@@ -2758,14 +2855,28 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     switch (q) {
       case _Quick.today:
         return 'Today';
+      case _Quick.yesterday:
+        return 'Yesterday';
+      case _Quick.thisWeek:
+        return 'This Week';
+      case _Quick.lastWeek:
+        return 'Last Week';
       case _Quick.thisMonth:
         return 'This Month';
       case _Quick.lastMonth:
         return 'Last Month';
       case _Quick.thisQuarter:
         return 'This Quarter';
+      case _Quick.lastQuarter:
+        return 'Last Quarter';
       case _Quick.thisYear:
+        return 'This Year';
+      case _Quick.lastYear:
+        return 'Last Year';
+      case _Quick.thisFinYear:
         return 'This Financial Year';
+      case _Quick.lastFinYear:
+        return 'Last Financial Year';
       case _Quick.all:
         return 'All Dates';
       case _Quick.custom:
@@ -2773,20 +2884,28 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     }
   }
 
+  /// After the dates are picked by hand: show the matching period name
+  /// (e.g. 01/12 – 31/12 → "This Month"), otherwise "Custom".
+  _Quick _matchQuick() {
+    for (final q in _Quick.values) {
+      if (q == _Quick.custom || q == _Quick.all) continue;
+      final r = _rangeOf(q);
+      if (_day(r.from) == _from && _day(r.to) == _to) return q;
+    }
+    return _Quick.custom;
+  }
+
   Future<void> _pickDate(bool isFrom) async {
     final now = DateTime.now();
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: isFrom
-          ? (_from.year < 2020 ? _day(now) : _from)
-          : (_to.year > now.year + 1 ? _day(now) : _to),
-      firstDate: DateTime(2000),
-      lastDate: DateTime(now.year + 2, 12, 31),
-      helpText: isFrom ? 'FROM DATE' : 'TO DATE',
+    final picked = await pickReportDate(
+      context,
+      initial: isFrom ? (_from.year < 2020 ? _day(now) : _from) : (_to.year > now.year + 1 ? _day(now) : _to),
+      first: DateTime(2000),
+      last: DateTime(now.year + 2, 12, 31),
+      title: isFrom ? 'FROM DATE' : 'TO DATE',
     );
     if (picked == null) return;
     setState(() {
-      _quick = _Quick.custom;
       if (isFrom) {
         _from = _day(picked);
         if (_to.isBefore(_from)) _to = _from;
@@ -2794,6 +2913,7 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
         _to = _day(picked);
         if (_from.isAfter(_to)) _from = _to;
       }
+      _quick = _matchQuick();
     });
   }
 
@@ -2805,16 +2925,28 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     if (res != null) onPick(res);
   }
 
+  ({DateTime from, DateTime to, _Quick quick})? _beforeDaybook;
+
   void _select(_RDef r) {
+    final wasDaybook = _selected?.id == 'daybook';
     setState(() {
       _selected = r;
       _rowSearch = '';
       _rowSearchCtrl.clear();
     });
-    if (r.id == 'daybook') _setQuick(_Quick.today);
-    // "As on" reports should not point to a future date.
-    final today = _day(DateTime.now());
-    if (r.asOn && _to.isAfter(today)) setState(() => _to = today);
+    // Day Book opens on Today (like Vyapar); leaving it brings back the dates you had.
+    if (r.id == 'daybook' && !wasDaybook) {
+      _beforeDaybook = (from: _from, to: _to, quick: _quick);
+      _setQuick(_Quick.today);
+    } else if (r.id != 'daybook' && wasDaybook && _beforeDaybook != null) {
+      final b = _beforeDaybook!;
+      setState(() {
+        _from = b.from;
+        _to = b.to;
+        _quick = b.quick;
+      });
+      _beforeDaybook = null;
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -2975,11 +3107,407 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     ),
   );
 
+  final DiscFilter _discFilter = DiscFilter();
+  final SerialFilter _serialFilter = SerialFilter();
+
+  List<DiscLine> get _discLines => [
+    for (final l in _rangeLines.where((l) => l.isSale))
+      DiscLine(
+        date: l.date,
+        ref: l.ref,
+        party: l.party,
+        item: l.name,
+        category: _categoryOf(l),
+        qty: l.qty,
+        gross: l.gross,
+        discount: l.discount,
+      ),
+  ];
+
+  /// All categories: New Products + the ones used on sales.
+  List<String> get _discCategories {
+    final s = <String>{
+      for (final p in _newProducts)
+        if (p.category.trim().isNotEmpty) p.category.trim(),
+      for (final l in _rangeLines.where((l) => l.isSale)) _categoryOf(l),
+    };
+    return s.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+  }
+
+  String _categoryOfName(String item) {
+    final np = _npByName[_k(item)];
+    final c = np?.category.trim() ?? '';
+    return c.isEmpty ? 'Uncategorised' : c;
+  }
+
+  /// Serial numbers from Purchases / Sales (the "Serial No." column) and
+  /// Inventory items. Sold on a sale = "Sold", otherwise "In Stock".
+  List<SerialLine> get _serialApp {
+    final map = <String, SerialLine>{};
+    List<String> split(String s) =>
+        s.split(RegExp(r'[,;\n/]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    final sorted = _lines.where((l) => _branchOk(l.branch) && l.hsn.isNotEmpty).toList()
+      ..sort((a, b) => (a.date ?? DateTime(2000)).compareTo(b.date ?? DateTime(2000)));
+    for (final i in _invFiltered) {
+      for (final sn in i.serialNumbers) {
+        if (sn.trim().isEmpty) continue;
+        map['${_k(i.name)}|${sn.trim().toLowerCase()}'] =
+            SerialLine(item: i.name, serial: sn.trim(), status: 'In Stock', party: i.location);
+      }
+    }
+    for (final l in sorted.where((l) => !l.isSale)) {
+      for (final sn in split(l.hsn)) {
+        map['${_k(l.name)}|${sn.toLowerCase()}'] =
+            SerialLine(item: l.name, serial: sn, status: 'In Stock', date: l.date, ref: l.ref, party: l.party);
+      }
+    }
+    for (final l in sorted.where((l) => l.isSale)) {
+      for (final sn in split(l.hsn)) {
+        map['${_k(l.name)}|${sn.toLowerCase()}'] =
+            SerialLine(item: l.name, serial: sn, status: 'Sold', date: l.date, ref: l.ref, party: l.party);
+      }
+    }
+    return map.values.toList();
+  }
+
+  /// Bank-Statement style "From [date] To [date]" box.
+  Widget _bankDates() {
+    final df = DateFormat('dd/MM/yyyy');
+    Widget box(String label, DateTime d, bool isFrom) => InkWell(
+      onTap: () => _pickDate(isFrom),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Text(label, style: const TextStyle(fontSize: 13, color: kSub)),
+        const SizedBox(width: 6),
+        Container(
+          padding: const EdgeInsets.only(bottom: 2),
+          decoration: const BoxDecoration(border: Border(bottom: BorderSide(color: kMute))),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(df.format(d), style: const TextStyle(fontSize: 13.5, color: kText)),
+            const SizedBox(width: 6),
+            const Icon(Icons.calendar_month_outlined, size: 18, color: kSub),
+          ]),
+        ),
+      ]),
+    );
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      color: const Color(0xFFF4F5F7),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        box('From', _from, true),
+        const SizedBox(width: 18),
+        box('To', _to, false),
+      ]),
+    );
+  }
+
+  /// "This Month ▾" period picker (Today / This Month / Last Month /
+  /// This Quarter / This Year / All / Custom) — sets the From–To dates.
+  Widget _periodBox() => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 10),
+    decoration: BoxDecoration(border: Border.all(color: kBorder), borderRadius: BorderRadius.circular(8)),
+    child: DropdownButtonHideUnderline(
+      child: DropdownButton<_Quick>(
+        value: _quick,
+        isDense: true,
+        dropdownColor: Colors.white,
+        style: const TextStyle(fontSize: 13, color: kText, fontWeight: FontWeight.w700),
+        items: [for (final q in _Quick.values) DropdownMenuItem(value: q, child: Text(_quickLabel(q)))],
+        onChanged: (q) {
+          if (q == null || q == _Quick.custom) return; // custom = pick the dates
+          _setQuick(q);
+        },
+      ),
+    ),
+  );
+
+  /// Toolbar start for the upload pages: period + From–To dates + firm filter.
+  Widget _uploadLeading(_RDef r) => Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+    _periodBox(),
+    _bankDates(),
+    _filterBar(
+        _RDef(r.id, r.title, r.group, r.icon,
+            dated: false, sales: r.sales, purchases: r.purchases, picker: r.picker, stockSource: r.stockSource),
+        false),
+  ]);
+
+  final Map<String, TaxFilter> _taxFilters = {};
+  final Map<String, ExpFilter> _expFilters = {};
+
+  /// Expenses for the selected firm and From – To dates.
+  List<Expense> get _expInRange => _expenses
+      .where((x) => _branchOk(x.branch) && _inRange(_parse(x.expenseDate) ?? x.createdAt))
+      .toList();
+
+  Future<void> _openExpense([Expense? e]) async {
+    final saved = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        settings: const RouteSettings(name: 'Add Expense'),
+        builder: (_) => AddExpenseScreen(existing: e),
+      ),
+    );
+    if (saved == true && mounted) await _load(force: true);
+  }
+
+  Future<void> _deleteExpense(Expense e) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        title: const Text('Delete expense?', style: TextStyle(color: kText, fontWeight: FontWeight.w700, fontSize: 17)),
+        content: Text('${e.category}  •  ₹${e.amount.toStringAsFixed(2)}  •  ${e.expenseDate}',
+            style: const TextStyle(color: kText)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFE94D5F), foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || e.id == null) return;
+    try {
+      await ExpenseService.delete(e.id!);
+      if (mounted) await _load(force: true);
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not delete: $err')));
+      }
+    }
+  }
+
+  final LoanFilter _loanFilter = LoanFilter();
+  final Map<String, OrderFilter> _orderFilters = {};
+
+  /// Sale + purchase orders for the firm and From – To dates.
+  List<OrderRec> get _orderRecs => [
+    for (final o in _so)
+      OrderRec(
+        date: _parse(o.orderDate) ?? o.createdAt,
+        no: o.orderNo,
+        party: o.customer?.name ?? '',
+        due: _parse(o.deliveryDate),
+        status: orderStatus(o.status),
+        type: 'Sale Order',
+        total: o.grandTotal,
+        user: o.addedBy ?? '',
+        items: [for (final li in o.lineItems) (name: li.description, qty: li.quantity.toDouble(), amount: li.lineTotal)],
+      ),
+    for (final o in _po)
+      OrderRec(
+        date: _parse(o.orderDate) ?? o.createdAt,
+        no: o.poNumber ?? '',
+        party: o.vendorName,
+        due: _parse(o.expectedDeliveryDate),
+        status: orderStatus(o.status),
+        type: 'Purchase Order',
+        total: _poAmount(o),
+        items: o.lineItems.isNotEmpty
+            ? [for (final li in o.lineItems) (name: li.description, qty: li.quantity.toDouble(), amount: li.lineTotal)]
+            : [(name: o.productName, qty: o.quantity.toDouble(), amount: o.quantity * o.expectedCost)],
+      ),
+  ];
+
+  /// Every party name the app knows (sales, purchases, orders) for the Party filter.
+  List<String> get _allParties {
+    final s = <String>{
+      for (final l in _lines)
+        if (l.party.trim().isNotEmpty && l.party.trim() != '--') l.party.trim(),
+      for (final o in _saleOrders)
+        if ((o.customer?.name ?? '').trim().isNotEmpty) o.customer!.name.trim(),
+      for (final o in _purchaseOrders)
+        if (o.vendorName.trim().isNotEmpty) o.vendorName.trim(),
+    };
+    return s.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+  }
+
   Widget _reportPanel(_RDef r) {
+    // Sale/ Purchase Orders & Order Item: Vyapar filters + toolbar.
+    if (r.id == 'orders' || r.id == 'orderitems') {
+      final items = r.id == 'orderitems';
+      final recs = _orderRecs;
+      final parties = _allParties;
+      final f = _orderFilters.putIfAbsent(r.id, () => OrderFilter());
+      return Container(
+        color: Colors.white,
+        child: UploadedReportPanel(
+          key: ValueKey('ord-${r.id}'),
+          reportId: r.id,
+          title: r.title,
+          leading: _uploadLeading(r),
+          from: _from,
+          to: _to,
+          defaultHeaders: items ? OrderReportView.itemHeaders : OrderReportView.orderHeaders,
+          bodyBuilder: (ctx, body) =>
+              OrderReportView(items: items, orders: recs, parties: parties, filter: f, body: body),
+          exportRows: (body) => OrderReportView.export(items, recs, f, body),
+        ),
+      );
+    }
+
+    // Loan Statement: Vyapar layout (accounts, EMI, summary) + toolbar.
+    if (r.id == 'loan') {
+      return Container(
+        color: Colors.white,
+        child: UploadedReportPanel(
+          key: const ValueKey('loan'),
+          reportId: r.id,
+          title: r.title,
+          leading: _uploadLeading(r),
+          from: _from,
+          to: _to,
+          defaultHeaders: LoanStatementView.headers,
+          ensureColumns: const [],
+          bodyBuilder: (ctx, body) => LoanStatementView(from: _from, to: _to, filter: _loanFilter, body: body),
+          exportRows: (body) => LoanStatementView.export(_loanFilter),
+        ),
+      );
+    }
+    // Expense / Expense Category / Expense Item: Vyapar layout + toolbar.
+    if (r.id == 'expense' || r.id == 'expensecat' || r.id == 'expenseitem') {
+      final list = _expInRange;
+      final f = _expFilters.putIfAbsent(r.id, () => ExpFilter());
+      final actions = ExpActions(add: () => _openExpense(), edit: _openExpense, delete: _deleteExpense);
+      return Container(
+        color: Colors.white,
+        child: UploadedReportPanel(
+          key: ValueKey('exp-${r.id}'),
+          reportId: r.id,
+          title: r.title,
+          leading: _uploadLeading(r),
+          from: _from,
+          to: _to,
+          defaultHeaders: r.id == 'expense'
+              ? ExpenseListView.headers
+              : r.id == 'expensecat'
+              ? ExpenseCategoryView.headers
+              : ExpenseItemView.headers,
+          bodyBuilder: (ctx, body) => r.id == 'expense'
+              ? ExpenseListView(expenses: list, filter: f, body: body, actions: actions)
+              : r.id == 'expensecat'
+              ? ExpenseCategoryView(expenses: list, filter: f, body: body, actions: actions)
+              : ExpenseItemView(expenses: list, filter: f, body: body, actions: actions),
+          exportRows: (body) => r.id == 'expense'
+              ? ExpenseListView.export(list, f, body)
+              : r.id == 'expensecat'
+              ? ExpenseCategoryView.export(list, f, body)
+              : ExpenseItemView.export(list, f, body),
+        ),
+      );
+    }
+
+    // Form 27EQ / TCS Receivable / TDS Payable / TDS Receivable: Vyapar columns + toolbar.
+    if (const {'form27eq', 'tcsrec', 'tdspay', 'tdsrec'}.contains(r.id)) {
+      final kind = TaxReportKind.of(r.id);
+      final tf = _taxFilters.putIfAbsent(r.id, () => TaxFilter());
+      return Container(
+        color: Colors.white,
+        child: UploadedReportPanel(
+          key: ValueKey('tax-${r.id}'),
+          reportId: r.id,
+          title: r.title,
+          leading: _uploadLeading(r),
+          from: _from,
+          to: _to,
+          defaultHeaders: kind.headers,
+          ensureColumns: const [],
+          bodyBuilder: (ctx, body) => TaxReportView(kind: kind, filter: tf, body: body),
+          exportRows: (body) => TaxReportView.export(kind, tf, body),
+        ),
+      );
+    }
+    // Item Wise Discount / Item Serial Report: Vyapar layout + toolbar.
+    if (r.id == 'itemdiscount' || r.id == 'itemserial') {
+      _serialFilter
+        ..from = _from
+        ..to = _to;
+      final isDisc = r.id == 'itemdiscount';
+      final disc = isDisc ? _discLines : const <DiscLine>[];
+      final cats = isDisc ? _discCategories : const <String>[];
+      final serials = isDisc ? const <SerialLine>[] : _serialApp;
+      return Container(
+        color: Colors.white,
+        child: UploadedReportPanel(
+          key: ValueKey('vy-${r.id}'),
+          reportId: r.id,
+          title: r.title,
+          leading: _uploadLeading(r),
+          from: _from,
+          to: _to,
+          defaultHeaders: isDisc ? ItemDiscountView.headers : ItemSerialView.headers,
+          ensureColumns: isDisc ? const ['Date'] : const ['Quantity', 'Date'],
+          bodyBuilder: (ctx, body) => isDisc
+              ? ItemDiscountView(
+              lines: disc, categories: cats, filter: _discFilter, body: body, categoryOf: _categoryOfName)
+              : ItemSerialView(app: serials, filter: _serialFilter, body: body),
+          exportRows: (body) => isDisc
+              ? ItemDiscountView.export(disc, _discFilter, body, _categoryOfName)
+              : ItemSerialView.export(serials, _serialFilter, body),
+        ),
+      );
+    }
+    // Bank Statement: bank-wise statements with each bank's own Excel / PDF.
+    if (r.id == 'bank') {
+      return BankStatementPanel(initialFrom: _from, initialTo: _to);
+    }
     final out = _build(r);
     final isBs = out.bsLeft != null;
     final q = _rowSearch.trim().toLowerCase();
     final rows = (q.isEmpty || isBs) ? out.rows : out.rows.where((row) => row.join(' ').toLowerCase().contains(q)).toList();
+
+    // Stock Summary By Item Category, Item Batch, Item Serial, Item Wise
+    // Discount: same toolbar as Bank Statement on the main page
+    // (Add · Upload · Files · Excel · PDF · ⋮). Uploaded rows are shown in
+    // the table; until something is uploaded, the app's own report is shown.
+    // Every report gets the common toolbar (period · dates · firm · Add ·
+    // Upload · Files · Excel · PDF · ⋮) — except Bank Statement (own page)
+    // and Balance Sheet (two-column layout).
+    if (r.id != 'bank' && r.id != 'bs') {
+      final appBody = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (out.summary.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Wrap(spacing: 10, runSpacing: 10, children: [
+              for (final s in out.summary) _summaryChip(s.key, s.value),
+            ]),
+          ),
+        if (out.note != null)
+          Container(
+            color: const Color(0xFFFFF8E6),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(children: [
+              const Icon(Icons.info_outline_rounded, size: 15, color: Color(0xFFB7791F)),
+              const SizedBox(width: 8),
+              Expanded(child: Text(out.note!, style: const TextStyle(fontSize: 11.5, color: Color(0xFF8A5A00)))),
+            ]),
+          ),
+        const Divider(height: 1, color: kBorder),
+        Expanded(child: _table(out, rows)),
+      ]);
+      return Container(
+        color: Colors.white,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+            child: Text(r.title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600, color: kText)),
+          ),
+          Expanded(
+            child: UploadedReportPanel(
+              reportId: r.id,
+              title: r.title,
+              leading: _uploadLeading(r),
+              from: _from,
+              to: _to,
+              fallback: appBody,
+              onAppExcel: () => _exportExcel(r, out, rows),
+              onAppPdf: () => _printPdf(r, out, rows),
+            ),
+          ),
+        ]),
+      );
+    }
 
     return Container(
       color: Colors.white,

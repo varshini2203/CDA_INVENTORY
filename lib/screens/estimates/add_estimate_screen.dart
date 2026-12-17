@@ -54,6 +54,7 @@ class _ItemRow {
   String? newProductId;
   String? linkedName;
   int stock = 0;
+  bool manual = false; // typed by hand, not picked from New Products
 
   _ItemRow({required this.id, this.unit = 'NONE', this.taxPercent = 0});
 
@@ -219,6 +220,7 @@ class _AddEstimateScreenState extends State<AddEstimateScreen> {
       final byId = {for (final p in products) p.productId: p};
       final byName = {for (final p in products) p.productName.trim().toLowerCase(): p};
       for (final r in _rows) {
+        if (r.manual) continue;
         final p = (r.newProductId != null ? byId[r.newProductId] : null) ??
             (r.itemController.text.trim().isEmpty ? null : byName[r.itemController.text.trim().toLowerCase()]);
         if (p != null) {
@@ -829,16 +831,31 @@ class _AddEstimateScreenState extends State<AddEstimateScreen> {
     ),
   );
 
+  /// Keeps whatever was typed as a manual item (not from New Products)
+  /// and closes the suggestion list.
+  void _useManualItem(_ItemRow r) {
+    if (r.itemController.text.trim().isEmpty) return;
+    setState(() {
+      r.manual = true;
+      r.newProductId = null;
+      r.linkedName = null;
+      r.stock = 0;
+      if (r.qtyController.text.trim().isEmpty) r.qtyController.text = '1';
+    });
+    r.itemFocus.unfocus();
+  }
+
   Widget _itemSearch(_ItemRow r) => RawAutocomplete<NewProduct>(
     textEditingController: r.itemController,
     focusNode: r.itemFocus,
     displayStringForOption: (p) => p.productName,
     optionsBuilder: (v) {
       final q = v.text.trim().toLowerCase();
-      if (q.isEmpty) return _products.take(25);
+      if (q.isEmpty) return const Iterable<NewProduct>.empty();
       return _products.where((p) => p.productName.toLowerCase().contains(q) || p.productCode.toLowerCase().contains(q)).take(25);
     },
     onSelected: (p) => setState(() {
+      r.manual = false;
       r.newProductId = p.productId;
       r.linkedName = p.productName;
       r.stock = p.quantity;
@@ -860,9 +877,12 @@ class _AddEstimateScreenState extends State<AddEstimateScreen> {
           r.newProductId = null;
           r.linkedName = null;
         }
+        if (v.trim().isEmpty) r.manual = false;
       }),
+      // Enter = keep the typed text as a new (manual) item
+      onFieldSubmitted: (_) => _useManualItem(r),
       decoration: InputDecoration(
-        hintText: 'Search item',
+        hintText: 'Search or type new item',
         hintStyle: const TextStyle(color: kTextMute, fontSize: 12.5),
         isDense: true,
         border: InputBorder.none,
@@ -871,7 +891,14 @@ class _AddEstimateScreenState extends State<AddEstimateScreen> {
         suffixIcon: r.newProductId != null
             ? Text('Stock ${r.stock}',
             style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: r.stock > 0 ? kGreen : kRed))
-            : null,
+            : (r.itemController.text.trim().isNotEmpty
+            ? Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(color: const Color(0xFFFFF4E5), borderRadius: BorderRadius.circular(4)),
+          child: const Text('New item',
+              style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700, color: Color(0xFFE67E22))),
+        )
+            : null),
       ),
     ),
     optionsViewBuilder: (context, onSelected, options) => Align(
@@ -885,6 +912,23 @@ class _AddEstimateScreenState extends State<AddEstimateScreen> {
           constraints: const BoxConstraints(maxHeight: 280),
           decoration: BoxDecoration(border: Border.all(color: kBorder), borderRadius: BorderRadius.circular(6)),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
+            InkWell(
+              onTap: () => _useManualItem(r),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                decoration: const BoxDecoration(border: Border(bottom: BorderSide(color: kBorder))),
+                child: Row(children: [
+                  const Icon(Icons.add_circle_outline_rounded, size: 16, color: kBlue),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text('Add "${r.itemController.text.trim()}" as new item',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: kBlue)),
+                  ),
+                ]),
+              ),
+            ),
             Container(
               color: kHeaderBg,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),

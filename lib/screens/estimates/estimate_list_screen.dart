@@ -13,6 +13,8 @@ import 'package:cda_inventory/services/estimate_service.dart';
 import 'package:cda_inventory/services/estimate_pdf_service.dart';
 import 'package:cda_inventory/models/estimate.dart';
 import 'package:cda_inventory/screens/estimates/add_estimate_screen.dart';
+import 'package:cda_inventory/screens/estimates/course_estimate_list_screen.dart';
+import 'package:cda_inventory/screens/estimates/estimate_new_items_screen.dart';
 import 'package:cda_inventory/screens/invoices/add_invoice_screen.dart';
 import 'package:cda_inventory/screens/purchases/add_purchase_screen.dart';
 import 'package:cda_inventory/widgets/common/sales_filters.dart';
@@ -566,21 +568,81 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       items: const [
         PopupMenuItem(value: 'estimate', child: Text('Add Estimate')),
+        PopupMenuItem(value: 'course', child: Text('Course Estimate')),
         PopupMenuItem(value: 'sale', child: Text('Add Sale')),
         PopupMenuItem(value: 'purchase', child: Text('Add Purchase')),
       ],
     );
     if (selected == 'estimate') _navigateToAddEstimate();
+    if (selected == 'course') _openCourseEstimates();
     if (selected == 'sale') _navigateToAddSale();
     if (selected == 'purchase') _navigateToAddPurchase();
   }
 
-  // ── Title row: "Estimate/Quotation ⌄" + "+ Add Estimate" ───────────────
+  void _openCourseEstimates() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: const RouteSettings(name: 'Course Estimate'),
+        builder: (_) => const CourseEstimateListScreen(),
+      ),
+    );
+  }
+
+  void _openNewItems() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        settings: const RouteSettings(name: 'New Items'),
+        builder: (_) => const EstimateNewItemsScreen(),
+      ),
+    );
+  }
+
+  Future<void> _showTitleMenu(BuildContext anchor) async {
+    final box = anchor.findRenderObject() as RenderBox?;
+    final pos = box?.localToGlobal(Offset(0, box.size.height)) ?? const Offset(20, 120);
+    final v = await showMenu<String>(
+      context: context,
+      color: Colors.white,
+      position: RelativeRect.fromLTRB(pos.dx, pos.dy + 4, pos.dx + 260, 0),
+      items: const [
+        PopupMenuItem(
+          value: 'estimate',
+          child: Row(children: [
+            Icon(Icons.request_quote_outlined, size: 18, color: Color(0xFF111827)),
+            SizedBox(width: 10),
+            Text('Estimate / Quotation', style: TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF111827))),
+          ]),
+        ),
+        PopupMenuItem(
+          value: 'course',
+          child: Row(children: [
+            Icon(Icons.school_outlined, size: 18, color: Color(0xFF111827)),
+            SizedBox(width: 10),
+            Text('Course Estimate', style: TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF111827))),
+          ]),
+        ),
+        PopupMenuItem(
+          value: 'new',
+          child: Row(children: [
+            Icon(Icons.fiber_new_outlined, size: 18, color: Color(0xFF111827)),
+            SizedBox(width: 10),
+            Text('New Items', style: TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF111827))),
+          ]),
+        ),
+      ],
+    );
+    if (v == 'course') _openCourseEstimates();
+    if (v == 'new') _openNewItems();
+  }
+
+  // ── Title row: "Estimate/Quotation ⌄" + "Course Estimate" + "+ Add Estimate" ──
   Widget _buildEstimateTitleRow() {
     return Row(
       children: [
-        InkWell(
-          onTap: () {},
+        Builder(builder: (anchor) => InkWell(
+          onTap: () => _showTitleMenu(anchor),
           borderRadius: BorderRadius.circular(8),
           child: Row(children: const [
             Text('Estimate/Quotation',
@@ -588,8 +650,34 @@ class _EstimateListScreenState extends State<EstimateListScreen> {
             SizedBox(width: 4),
             Icon(Icons.keyboard_arrow_down_rounded, color: kTextSub),
           ]),
-        ),
+        )),
         const Spacer(),
+        OutlinedButton.icon(
+          onPressed: _openNewItems,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: const Color(0xFFE67E22),
+            backgroundColor: Colors.white,
+            side: const BorderSide(color: Color(0xFFF8D9B0)),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          icon: const Icon(Icons.fiber_new_outlined, size: 18),
+          label: const Text('New Items', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+        ),
+        const SizedBox(width: 10),
+        OutlinedButton.icon(
+          onPressed: _openCourseEstimates,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: kTextDark,
+            backgroundColor: Colors.white,
+            side: const BorderSide(color: Color(0xFFD1D5DB)),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          icon: const Icon(Icons.school_outlined, size: 18),
+          label: const Text('Course Estimate', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+        ),
+        const SizedBox(width: 10),
         ElevatedButton.icon(
           onPressed: _navigateToAddEstimate,
           style: ElevatedButton.styleFrom(

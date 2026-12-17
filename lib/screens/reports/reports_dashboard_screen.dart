@@ -11,7 +11,6 @@ import 'invoice_report_screen.dart';
 import 'stock_history_report_screen.dart';
 import 'purchase_report_screen.dart';
 import 'new_products_report_screen.dart';
-import 'overall_stock_report_screen.dart';
 import 'stock_management_report_screen.dart';
 import 'details_reports_screen.dart';
 import 'package:cda_inventory/models/purchase.dart';
@@ -465,21 +464,6 @@ class _ReportsDashboardScreenState extends State<ReportsDashboardScreen>
                     _sectionLabel('DETAILED REPORTS'),
                     const SizedBox(height: 8),
                     _ReportListTile(
-                      icon: Icons.inventory_rounded,
-                      title: 'Overall Stock Summary',
-                      subtitle: 'New Products stock  ·  serial nos, prices, '
-                          'low / out of stock  ·  PDF & Excel',
-                      color: kTeal,
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                            settings: const RouteSettings(
-                                name: 'Overall Stock Summary Report'),
-                            builder: (_) => OverallStockReportScreen(
-                                initialBranch: _selectedBranch)),
-                      ),
-                    ),
-                    _ReportListTile(
                       icon: Icons.flight_takeoff_rounded,
                       title: 'Drone In / Out',
                       subtitle:
@@ -866,20 +850,27 @@ class _ReportListTile extends StatelessWidget {
           BoxShadow(color: Colors.black.withOpacity(0.04), blurRadius: 8, offset: const Offset(0, 2)),
         ],
       ),
-      child: ListTile(
-        onTap: onTap,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-        leading: Container(
-          width: 44,
-          height: 44,
-          decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
-          child: Icon(icon, color: color, size: 20),
+      // Own Material so the ListTile's tap ripple is not hidden by the
+      // white box (removes the "ListTile background color" debug error).
+      child: Material(
+        type: MaterialType.transparency,
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
+        child: ListTile(
+          onTap: onTap,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+          leading: Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, color: color, size: 20),
+          ),
+          title: Text(title,
+              style: const TextStyle(
+                  color: _ReportsDashboardScreenState.kNavy, fontWeight: FontWeight.w700, fontSize: 14)),
+          subtitle: Text(subtitle, style: TextStyle(color: Colors.grey.shade500, fontSize: 11.5)),
+          trailing: Icon(Icons.chevron_right_rounded, color: Colors.grey.shade400),
         ),
-        title: Text(title,
-            style: const TextStyle(
-                color: _ReportsDashboardScreenState.kNavy, fontWeight: FontWeight.w700, fontSize: 14)),
-        subtitle: Text(subtitle, style: TextStyle(color: Colors.grey.shade500, fontSize: 11.5)),
-        trailing: Icon(Icons.chevron_right_rounded, color: Colors.grey.shade400),
       ),
     );
   }
