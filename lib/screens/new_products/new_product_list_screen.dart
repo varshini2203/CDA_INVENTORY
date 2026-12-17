@@ -12,6 +12,7 @@ import 'new_product_detail_screen.dart';
 import 'new_product_category_screen.dart';
 import 'package:cda_inventory/screens/bulk_import/bulk_import_screen.dart';
 import 'products_history_screen.dart';
+import 'package:cda_inventory/widgets/reports/vyapar_stock_import_dialog.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  NEW PRODUCT LIST SCREEN  (dashboard + search + filters + sort + view/
@@ -683,6 +684,16 @@ class _NewProductListScreenState extends State<NewProductListScreen>
               onPressed: (_products == null || _products!.isEmpty)
                   ? null
                   : _enterSelectMode,
+            ),
+            IconButton(
+              icon: const Icon(Icons.inventory_rounded),
+              tooltip: 'Import Stock Summary (clear & replace stock)',
+              onPressed: _products == null
+                  ? null
+                  : () async {
+                final done = await VyaparStockImportDialog.run(context, _products!);
+                if (done) _loadProducts();
+              },
             ),
             IconButton(
               icon: const Icon(Icons.upload_file_rounded),

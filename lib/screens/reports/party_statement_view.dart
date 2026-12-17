@@ -683,7 +683,7 @@ class _PartyStatementViewState extends State<PartyStatementView> {
     final rows = <List<(String, Color)>>[
       [(_d.format(_from), kSub), ('Opening Balance', kSub), ('', kText), ('', kText), ('', kText), (rb(opening), kText)],
       for (final l in lines)
-            () {
+        () {
           final (dr, cr) = _drCr(l);
           return <(String, Color)>[
             (_d.format(l.r.date), kText),

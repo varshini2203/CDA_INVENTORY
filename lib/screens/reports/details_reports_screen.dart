@@ -75,6 +75,26 @@ import 'package:cda_inventory/services/purchase_service.dart';
 import 'package:cda_inventory/services/sale_order_service.dart';
 import 'package:cda_inventory/services/sale_return_service.dart';
 import 'package:cda_inventory/widgets/reports/branch_filter_bar.dart';
+import 'package:cda_inventory/screens/reports/sale_invoices_report_view.dart';
+import 'package:cda_inventory/screens/reports/purchase_bills_report_view.dart';
+import 'package:cda_inventory/screens/reports/day_book_view.dart';
+import 'package:cda_inventory/screens/reports/all_transactions_view.dart';
+import 'package:cda_inventory/screens/reports/bill_wise_profit_view.dart';
+import 'package:cda_inventory/screens/reports/profit_loss_view.dart';
+import 'package:cda_inventory/screens/reports/stock_summary_view.dart';
+import 'package:cda_inventory/screens/reports/party_statement_view.dart';
+import 'package:cda_inventory/screens/reports/party_wise_profit_view.dart';
+import 'package:cda_inventory/screens/reports/all_parties_view.dart';
+import 'package:cda_inventory/screens/reports/party_item_view.dart';
+import 'package:cda_inventory/screens/reports/sale_purchase_party_view.dart';
+import 'package:cda_inventory/screens/reports/gstr1_view.dart';
+import 'package:cda_inventory/screens/reports/gstr3b_view.dart';
+import 'package:cda_inventory/screens/reports/vyapar_sheets_view.dart';
+import 'package:cda_inventory/services/vyapar_sale_import_service.dart';
+import 'package:cda_inventory/services/vyapar_item_cost_service.dart';
+import 'package:cda_inventory/services/vyapar_balance_sheet_service.dart';
+import 'package:file_picker/file_picker.dart' as fp;
+import 'package:cda_inventory/widgets/reports/vyapar_item_cost_dialog.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Report catalogue
@@ -344,6 +364,11 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
   List<NewProduct> _newProducts = [];
   List<InventoryItem> _inventory = [];
   List<CustomerDetails> _customers = [];
+  // Vyapar item cost (Stock Summary import) — used first for profit.
+  Map<String, double> _vyCost = {};
+  // Imported Vyapar Balance Sheet + which one the Balance Sheet shows.
+  VyBsSnapshot? _vyBs;
+  bool _bsVyapar = false;
 
   // Built once after load
   List<_Line> _lines = [];
@@ -439,6 +464,16 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
       _newProducts = r[10].cast<NewProduct>();
       _inventory = r[11].cast<InventoryItem>();
       _customers = r[12].cast<CustomerDetails>();
+      try {
+        _vyBs = await VyaparBalanceSheetService.load();
+      } catch (e) {
+        debugPrint('Vyapar balance sheet: $e');
+      }
+      try {
+        _vyCost = await VyaparItemCostService.getCosts(forceRefresh: force);
+      } catch (e) {
+        debugPrint('Vyapar item costs: $e');
+      }
       _buildIndexes();
       if (!mounted) return;
       setState(() => _loading = false);
@@ -1416,11 +1451,18 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     }
     for (final x in _saleReturns) {
       if (!_branchOk(x.branch)) continue;
-      touch(x.customerName, rec: -x.amount, cust: true);
+      // Like Vyapar: only the part not yet refunded is owed to the party.
+      final m = RegExp(r'Balance to pay:\s*([0-9.]+)').firstMatch(x.reason);
+      final due = m == null ? 0.0 : (double.tryParse(m.group(1)!) ?? 0.0);
+      touch(x.customerName, rec: -due, cust: true);
     }
     for (final p in _purchases) {
       if (!_branchOk(p.branch)) continue;
-      touch(p.displayVendorName, phone: p.partyPhone ?? p.party?.phone ?? '', pay: p.displayAmount, vend: true);
+      // Like Vyapar: a purchase is paid when saved — only an imported
+      // "Balance due in Vyapar: X" stays payable.
+      final m = RegExp(r'Balance due in Vyapar:\s*([0-9.]+)').firstMatch(p.description ?? '');
+      final due = m == null ? 0.0 : (double.tryParse(m.group(1)!) ?? 0.0);
+      touch(p.displayVendorName, phone: p.partyPhone ?? p.party?.phone ?? '', pay: due, vend: true);
     }
     for (final x in _paymentOuts) {
       if (!_branchOk(x.branch)) continue;
@@ -1428,7 +1470,8 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     }
     for (final x in _purchaseReturns) {
       if (!_branchOk(x.branch)) continue;
-      touch(x.vendorName, pay: -x.amount, vend: true);
+      // Purchase return money is taken back at once (paid purchases).
+      touch(x.vendorName, vend: true);
     }
     return m;
   }
@@ -2241,56 +2284,110 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
   ({
   double salesTaxable, double shippingIn, double outputTax, double debtors,
   double saleReturns, double purchTaxable, double inputTax, double creditors,
-  double purchaseReturns, double expenses, double cash, double bank, double stock
+  double purchaseReturns, double expenses, double cash, double bank, double stock,
+  Map<String, double> debtorsByParty, Map<String, double> bankByAccount,
+  double outCgst, double outSgst, double outIgst, double inCgst, double inSgst, double inIgst
   }) _accounts() {
+    // Like Vyapar: a purchase is PAID when it is saved (its payment type is
+    // cash or a bank), except a "Balance due in Vyapar: X" from the import.
+    // A credit note's refunded part is paid out in cash.
+    final debtorsByParty = <String, double>{};
+    final bankByAccount = <String, double>{};
+    double outCgst = 0, outSgst = 0, outIgst = 0, inCgst = 0, inSgst = 0, inIgst = 0;
+    void bankMove(String mode, double v) {
+      final k = mode.trim().isEmpty ? 'Bank' : mode.trim();
+      bankByAccount[k] = (bankByAccount[k] ?? 0) + v;
+    }
+    void owe(String party, double v) {
+      final k = party.trim().isEmpty ? '-' : party.trim();
+      debtorsByParty[k] = (debtorsByParty[k] ?? 0) + v;
+    }
     double salesTaxable = 0, shippingIn = 0, outputTax = 0, salesTotal = 0, received = 0;
     double saleReturns = 0, purchTaxable = 0, inputTax = 0, purchTotal = 0, paid = 0;
     double purchaseReturns = 0, expenses = 0, cashIn = 0, cashOut = 0, bankIn = 0, bankOut = 0;
 
     for (final i in _invoices) {
       if (!_branchOk(i.branch) || !_upTo(i.purchaseDateTime ?? i.addedAt)) continue;
+      if (i.status == 'Cancelled') continue;
       salesTaxable += i.subtotal;
-      outputTax += i.totalTax + i.shippingTaxAmount;
+      final gst = i.totalTax + i.shippingTaxAmount;
+      outputTax += gst;
+      if (i.isInterState) {
+        outIgst += gst;
+      } else {
+        outCgst += gst / 2;
+        outSgst += gst / 2;
+      }
       shippingIn += i.shipping;
       salesTotal += i.displayAmount;
+      var got = 0.0;
       if (i.payments.isEmpty) {
         if (i.status == 'Paid') {
+          got = i.displayAmount;
           received += i.displayAmount;
           if (_isCash(i.paymentMode)) {
             cashIn += i.displayAmount;
           } else {
             bankIn += i.displayAmount;
+            bankMove(i.paymentMode, i.displayAmount);
           }
         }
       } else {
         for (final p in i.payments) {
           if (!_upTo(p.date)) continue;
+          got += p.amount;
           received += p.amount;
           if (_isCash(p.method)) {
             cashIn += p.amount;
           } else {
             bankIn += p.amount;
+            bankMove(p.method, p.amount);
           }
         }
       }
+      owe(_partyOfInv(i), i.displayAmount - got);
     }
     for (final x in _paymentIns) {
       if (!_branchOk(x.branch) || !_upTo(_parse(x.paymentDate) ?? x.createdAt)) continue;
       received += x.advanceAmount;
+      owe(x.customerName, -x.advanceAmount);
       if (_isCash(x.paymentMode)) {
         cashIn += x.advanceAmount;
       } else {
         bankIn += x.advanceAmount;
+        bankMove(x.paymentMode, x.advanceAmount);
       }
     }
     for (final x in _saleReturns) {
-      if (_branchOk(x.branch) && _upTo(_parse(x.returnDate) ?? x.createdAt)) saleReturns += x.amount;
+      if (!_branchOk(x.branch) || !_upTo(_parse(x.returnDate) ?? x.createdAt)) continue;
+      saleReturns += x.amount;
+      final m = RegExp(r'Balance to pay:\s*([0-9.]+)').firstMatch(x.reason);
+      final due = m == null ? 0.0 : (double.tryParse(m.group(1)!) ?? 0.0);
+      final refunded = (x.amount - due).clamp(0, double.infinity).toDouble();
+      // The return lowers what the party owes; the refunded part is paid back.
+      owe(x.customerName, -x.amount + refunded);
+      received -= refunded;
+      cashOut += refunded;
     }
+    double purchDue = 0;
     for (final p in _purchases) {
       if (!_branchOk(p.branch) || !_upTo(_parse(p.purchaseDate) ?? p.createdAt)) continue;
       purchTaxable += p.subtotal;
       inputTax += p.totalTax;
+      inCgst += p.totalTax / 2;
+      inSgst += p.totalTax / 2;
       purchTotal += p.displayAmount;
+      final m = RegExp(r'Balance due in Vyapar:\s*([0-9.]+)').firstMatch(p.description ?? '');
+      final due = m == null ? 0.0 : (double.tryParse(m.group(1)!) ?? 0.0);
+      final payNow = (p.displayAmount - due).clamp(0, double.infinity).toDouble();
+      purchDue += due;
+      paid += payNow;
+      if (_isCash(p.paymentType)) {
+        cashOut += payNow;
+      } else {
+        bankOut += payNow;
+        bankMove(p.paymentType, -payNow);
+      }
     }
     for (final x in _paymentOuts) {
       if (!_branchOk(x.branch) || !_upTo(_parse(x.paymentDate) ?? x.createdAt)) continue;
@@ -2299,6 +2396,7 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
         cashOut += x.amount;
       } else {
         bankOut += x.amount;
+        bankMove(x.paymentMode, -x.amount);
       }
     }
     for (final x in _purchaseReturns) {
@@ -2315,56 +2413,183 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     salesTaxable: salesTaxable,
     shippingIn: shippingIn,
     outputTax: outputTax,
-    debtors: salesTotal - received - saleReturns,
+    debtors: debtorsByParty.values.fold(0.0, (s, v) => s + v),
     saleReturns: saleReturns,
     purchTaxable: purchTaxable,
     inputTax: inputTax,
-    creditors: purchTotal - paid - purchaseReturns,
+    creditors: purchTotal - paid - purchaseReturns, // = Vyapar balances due − payment-outs − returns
     purchaseReturns: purchaseReturns,
     expenses: expenses,
     cash: cashIn - cashOut,
     bank: bankIn - bankOut,
     stock: stock,
+    debtorsByParty: debtorsByParty,
+    bankByAccount: bankByAccount,
+    outCgst: outCgst,
+    outSgst: outSgst,
+    outIgst: outIgst,
+    inCgst: inCgst,
+    inSgst: inSgst,
+    inIgst: inIgst,
     );
   }
 
+  _BsNode _fromVy(VyBsNode n) => _BsNode(n.label, n.amount, [for (final c in n.children) _fromVy(c)]);
+
+  /// The imported Vyapar Balance Sheet, exactly as Vyapar shows it.
+  _Out _vyBalanceSheet(VyBsSnapshot v) {
+    final left = [for (final n in v.left) _fromVy(n)];
+    final right = [for (final n in v.right) _fromVy(n)];
+    final rows = <List<String>>[];
+    void flat(String side, List<_BsNode> nodes, int depth) {
+      for (final n in nodes) {
+        rows.add([side, '${'    ' * depth}${n.label}', _money(n.amount)]);
+        flat(side, n.children, depth + 1);
+      }
+    }
+
+    flat('Equities & Liabilities', left, 0);
+    rows.add(['Equities & Liabilities', 'Total Equities & Liabilities', _money(v.totalLeft)]);
+    flat('Assets', right, 0);
+    rows.add(['Assets', 'Total Assets', _money(v.totalRight)]);
+    final at = v.importedAt;
+    return _Out(
+      cols: ['Side', 'Account', 'Amount'],
+      numCols: {2},
+      rows: rows,
+      bsLeft: left,
+      bsRight: right,
+      summary: [
+        MapEntry('Total Assets', _money(v.totalRight)),
+        MapEntry('Total Equities & Liabilities', _money(v.totalLeft)),
+      ],
+      note: 'Imported from Vyapar${v.fileName.isEmpty ? '' : ' (${v.fileName})'}'
+          '${at == null ? '' : ' on ${_d2(at.day)}-${_d2(at.month)}-${at.year} ${_d2(at.hour)}:${_d2(at.minute)}'}'
+          ' — shown exactly as in Vyapar. Switch to "App data" for the figures from this app.',
+    );
+  }
+
+  static String _d2(int n) => n.toString().padLeft(2, '0');
+
+  Future<void> _importVyaparBalanceSheet() async {
+    final res = await fp.FilePicker.pickFiles(type: fp.FileType.custom, allowedExtensions: ['xlsx'], withData: true);
+    if (res == null || res.files.isEmpty || res.files.single.bytes == null) return;
+    VyBsSnapshot snap;
+    try {
+      snap = VyaparBalanceSheetService.parse(res.files.single.bytes!, fileName: res.files.single.name);
+    } catch (e) {
+      _snack(e is FormatException ? e.message : 'Could not read the file: $e', error: true);
+      return;
+    }
+    if (!mounted) return;
+    int count(List<VyBsNode> l) => l.fold(0, (s, n) => s + 1 + count(n.children));
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        title: const Text('Import Vyapar Balance Sheet?', style: TextStyle(color: kText, fontSize: 17)),
+        content: Text(
+          '${snap.title}\n'
+              '${count(snap.left) + count(snap.right)} accounts\n'
+              'Total Equities & Liabilities: ${_money(snap.totalLeft)}\n'
+              'Total Assets: ${_money(snap.totalRight)}\n\n'
+              'This replaces the last imported Vyapar Balance Sheet. App data is not changed.',
+          style: const TextStyle(color: kText, height: 1.5),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Import')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await VyaparBalanceSheetService.save(snap);
+      final saved = await VyaparBalanceSheetService.load();
+      if (!mounted) return;
+      setState(() {
+        _vyBs = saved ?? snap;
+        _bsVyapar = true;
+      });
+      _snack('Vyapar Balance Sheet imported');
+    } catch (e) {
+      _snack('Import failed: $e', error: true);
+    }
+  }
+
   _Out _rBalanceSheet() {
+    if (_bsVyapar && _vyBs != null) return _vyBalanceSheet(_vyBs!);
     final a = _accounts();
-    final netIncome = (a.salesTaxable + a.shippingIn - a.saleReturns) -
-        (a.purchTaxable - a.purchaseReturns) + a.stock - a.expenses;
-    final currentAssets = a.debtors + a.inputTax + a.bank + a.cash + a.stock;
+    // Net Income = this year's Net Profit (1 Jan → As on), as in Vyapar.
+    final netIncome = _pnl(DateTime(_to.year, 1, 1), _to, _branch).netProfit;
+    final debtors = a.debtorsByParty.entries.where((e) => e.value.abs() > 0.009).toList()
+      ..sort((x, y) => x.key.toLowerCase().compareTo(y.key.toLowerCase()));
+    final banks = a.bankByAccount.entries.where((e) => e.value.abs() > 0.009).toList()
+      ..sort((x, y) => x.key.toLowerCase().compareTo(y.key.toLowerCase()));
+    final bankTotal = banks.fold(0.0, (s, e) => s + e.value);
+    final debtorTotal = debtors.fold(0.0, (s, e) => s + e.value);
+    final creditors = a.creditors < 0 ? 0.0 : a.creditors;
+    final advances = a.creditors < 0 ? -a.creditors : 0.0; // paid more than due → asset
+
     const fixedAssets = 0.0;
+    final currentAssets = debtorTotal + a.inputTax + bankTotal + a.cash + a.stock + advances;
     final totalAssets = fixedAssets + currentAssets;
-    final currentLiab = a.creditors + a.outputTax;
-    final capital = totalAssets - currentLiab;
-    final ownersEquity = capital - netIncome; // balancing figure
+    final outDuties = a.outputTax;
+    final currentLiab = creditors + outDuties;
+    final capital = netIncome;
+    // Whatever does not balance is shown like Vyapar's "Difference in
+    // Opening Balance" (opening stock / balances that were never entered).
+    final difference = totalAssets - capital - currentLiab;
 
     final left = <_BsNode>[
       _BsNode('Capital Account', capital, [
-        _BsNode("Owner's Equity", ownersEquity),
+        const _BsNode("Owner's Equity", 0, [
+          _BsNode("Owner's Equity [Default]", 0),
+          _BsNode('Adjustments', 0),
+        ]),
         _BsNode('Reserves & Surplus', netIncome, [
+          const _BsNode('Reserves & Surplus [Default]', 0),
           _BsNode('Net Income (Profit)', netIncome),
-          const _BsNode('Revaluation Reserve', 0),
           const _BsNode('Retained Earnings', 0),
         ]),
       ]),
       const _BsNode('Long-term Liabilities', 0),
       _BsNode('Current Liabilities', currentLiab, [
-        _BsNode('Sundry Creditors', a.creditors),
-        _BsNode('Duties & Taxes (GST payable)', a.outputTax),
+        _BsNode('Sundry Creditors', creditors),
+        _BsNode('Outward Duties & Taxes', outDuties, [
+          _BsNode('Output GST', outDuties, [
+            _BsNode('Output CGST', a.outCgst),
+            _BsNode('Output SGST', a.outSgst),
+            _BsNode('Output IGST', a.outIgst),
+          ]),
+        ]),
+        const _BsNode('Other Current Liabilities', 0),
+      ]),
+      const _BsNode('Other Liabilities', 0),
+      _BsNode('Difference in Opening Balance', difference, [
+        _BsNode('Opening Stock Balance', difference),
       ]),
     ];
     final right = <_BsNode>[
       const _BsNode('Fixed Assets', fixedAssets),
       const _BsNode('Non Current Assets', 0),
       _BsNode('Current Assets', currentAssets, [
-        _BsNode('Sundry Debtors', a.debtors),
-        _BsNode('Input Duties & Taxes', a.inputTax),
-        _BsNode('Bank Accounts', a.bank),
-        _BsNode('Cash Accounts', a.cash),
-        const _BsNode('Other Current Assets', 0),
+        _BsNode('Sundry Debtors', debtorTotal, [for (final e in debtors) _BsNode(e.key, e.value)]),
+        _BsNode('Input Duties & Taxes', a.inputTax, [
+          _BsNode('Input GST', a.inputTax, [
+            _BsNode('Input CGST', a.inCgst),
+            _BsNode('Input SGST', a.inSgst),
+            _BsNode('Input IGST', a.inIgst),
+          ]),
+        ]),
+        _BsNode('Bank Accounts', bankTotal, [for (final e in banks) _BsNode(e.key, e.value)]),
+        _BsNode('Cash Accounts', a.cash, [_BsNode('Cash', a.cash)]),
+        _BsNode('Other Current Assets', advances, [
+          if (advances > 0) _BsNode('Advance paid to suppliers', advances),
+        ]),
         _BsNode('Stock-in-hand', a.stock),
       ]),
+      const _BsNode('Other Assets', 0),
     ];
 
     // Flat rows for Excel / PDF
@@ -2392,8 +2617,10 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
         MapEntry('Total Liabilities', _money(currentLiab)),
         MapEntry('Net Income', _money(netIncome)),
       ],
-      note: "Stock-in-hand = today's New Products stock × purchase price. Cash = payments with "
-          "mode 'Cash' (expenses counted as cash); other modes = Bank. Owner's Equity is the balancing figure.",
+      note: 'Like Vyapar: purchases are paid when saved (by their payment type); Net Income = this '
+          "year's Net Profit; Stock-in-hand = New Products stock × purchase price; Cash = 'Cash' payments "
+          '(expenses and credit-note refunds as cash); other modes = Bank accounts. '
+          '"Difference in Opening Balance" is the balancing figure (opening balances never entered).',
     );
   }
 
@@ -3107,6 +3334,479 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     ),
   );
 
+  /// Reload only the sale data, without the full-page spinner, so the
+  /// Sale report keeps its filters (used after import / edit / new sale).
+  Future<void> _reloadSales() async {
+    try {
+      final r = await Future.wait<List<dynamic>>([
+        InvoiceService().fetchInvoices(forceRefresh: true),
+        SaleReturnService.getAllSaleReturns(forceRefresh: true),
+      ]);
+      _invoices = r[0].cast<Invoice>();
+      _saleReturns = r[1].cast<SaleReturn>();
+      _buildIndexes();
+      if (mounted) setState(() {});
+    } catch (e) {
+      _snack('Could not reload sales: $e', error: true);
+    }
+  }
+
+  Future<void> _reloadPurchases() async {
+    try {
+      _purchases = await PurchaseService.getAllPurchases(forceRefresh: true);
+      _buildIndexes();
+      if (mounted) setState(() {});
+    } catch (e) {
+      _snack('Could not reload purchases: $e', error: true);
+    }
+  }
+
+  /// Every transaction as a Day Book line (all dates; the view picks one).
+  ///  • Sale: Money In = payments taken with the sale on that day (or the
+  ///    full amount for a "Paid" sale with no payment lines). Later
+  ///    payments recorded on the invoice show as "Sale Payment" lines.
+  ///    Payments that came from a Payment-In are shown on the Payment-In.
+  ///  • Purchase / Payment-Out / Expense / Credit Note → Money Out.
+  ///  • Payment-In / Purchase Return → Money In.  Estimate → no money.
+  List<DayBookRow> _dayBookRows() {
+    final out = <DayBookRow>[];
+    final piIds = {for (final x in _paymentIns) if (x.id != null) x.id!};
+    bool fromPaymentIn(String payId) => piIds.contains(payId.split('_').first);
+    bool same(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
+
+    for (final i in _invoices) {
+      final d = i.purchaseDateTime ?? i.addedAt;
+      if (d == null) continue;
+      final cancelled = i.status == 'Cancelled';
+      final own = i.payments.where((p) => !fromPaymentIn(p.id)).toList();
+      double inToday;
+      if (cancelled) {
+        inToday = 0;
+      } else if (i.payments.isEmpty) {
+        inToday = i.status == 'Paid' ? i.displayAmount : 0;
+      } else {
+        inToday = own.where((p) => same(p.date, d)).fold(0.0, (s, p) => s + p.amount);
+      }
+      out.add(DayBookRow(
+        date: d,
+        name: _partyOfInv(i),
+        ref: i.invoiceNo,
+        type: cancelled ? 'Sale [Cancelled]' : 'Sale',
+        paymentType: i.payments.isNotEmpty ? i.payments.last.method : i.paymentMode,
+        total: cancelled ? 0 : i.displayAmount,
+        moneyIn: inToday.clamp(0, double.infinity).toDouble(),
+        branch: i.branch,
+        invoice: i,
+      ));
+      if (cancelled) continue;
+      for (final p in own.where((p) => !same(p.date, d))) {
+        out.add(DayBookRow(
+          date: p.date,
+          name: _partyOfInv(i),
+          ref: i.invoiceNo,
+          type: 'Sale Payment',
+          paymentType: p.method,
+          total: p.amount,
+          moneyIn: p.amount,
+          branch: i.branch,
+          invoice: i,
+        ));
+      }
+    }
+    for (final x in _paymentIns) {
+      final d = _parse(x.paymentDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(DayBookRow(
+          date: d, name: x.customerName, ref: x.referenceNumber, type: 'Payment-In',
+          paymentType: x.paymentMode, total: x.amount, moneyIn: x.amount, branch: x.branch));
+    }
+    for (final p in _purchases) {
+      final d = _parse(p.purchaseDate) ?? p.createdAt;
+      if (d == null) continue;
+      final m = RegExp(r'Balance due in Vyapar:\s*([0-9.]+)').firstMatch(p.description ?? '');
+      final due = m == null ? 0.0 : (double.tryParse(m.group(1)!) ?? 0.0);
+      out.add(DayBookRow(
+          date: d, name: p.displayVendorName, ref: p.invoiceNumber, type: 'Purchase',
+          paymentType: p.paymentType, total: p.displayAmount,
+          moneyOut: (p.displayAmount - due).clamp(0, double.infinity).toDouble(), branch: p.branch, purchase: p));
+    }
+    for (final x in _paymentOuts) {
+      final d = _parse(x.paymentDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(DayBookRow(
+          date: d, name: x.vendorName, ref: x.referenceNumber, type: 'Payment-Out',
+          paymentType: x.paymentMode, total: x.amount, moneyOut: x.amount, branch: x.branch));
+    }
+    for (final x in _saleReturns) {
+      final d = _parse(x.returnDate) ?? x.createdAt;
+      if (d == null) continue;
+      final m = RegExp(r'Balance to pay:\s*([0-9.]+)').firstMatch(x.reason);
+      final due = m == null ? 0.0 : (double.tryParse(m.group(1)!) ?? 0.0);
+      out.add(DayBookRow(
+          date: d, name: x.customerName, ref: x.referenceInvoice,
+          type: x.referenceInvoice.startsWith('CN-') ? 'Credit Note' : 'Sale Return',
+          paymentType: '', total: x.amount,
+          moneyOut: (x.amount - due).clamp(0, double.infinity).toDouble(), branch: x.branch));
+    }
+    for (final x in _purchaseReturns) {
+      final d = _parse(x.returnDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(DayBookRow(
+          date: d, name: x.vendorName, ref: x.referenceInvoice, type: 'Purchase Return',
+          paymentType: '', total: x.amount, moneyIn: x.amount, branch: x.branch));
+    }
+    for (final x in _expenses) {
+      final d = _parse(x.expenseDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(DayBookRow(
+          date: d, name: x.paidTo, ref: x.category, type: 'Expense',
+          paymentType: '', total: x.amount, moneyOut: x.amount, branch: x.branch));
+    }
+    for (final e in _estimates) {
+      final d = e.estimateDateTime ?? e.addedAt;
+      if (d == null) continue;
+      out.add(DayBookRow(
+          date: d, name: e.partyName, ref: e.referenceNo, type: 'Estimate',
+          paymentType: '', total: e.grandTotal, branch: e.branch));
+    }
+    return out;
+  }
+
+  /// Every document as one All Transactions line (all dates).
+  List<TxnRow> _allTxnRows() {
+    final out = <TxnRow>[];
+    String st(double total, double done, double bal) =>
+        bal <= 0.01 ? 'Paid' : (done > 0.009 ? 'Partial' : 'Unpaid');
+    double due(String text, String label) {
+      final m = RegExp('$label:\\s*([0-9.]+)').firstMatch(text);
+      return m == null ? 0.0 : (double.tryParse(m.group(1)!) ?? 0.0);
+    }
+
+    for (final i in _invoices) {
+      final d = i.purchaseDateTime ?? i.addedAt;
+      if (d == null) continue;
+      if (i.status == 'Cancelled') {
+        out.add(TxnRow(
+            date: d, ref: i.invoiceNo, party: _partyOfInv(i), type: 'Sale [Cancelled]', total: 0,
+            paymentType: i.paymentMode, status: 'Cancelled', description: i.notes ?? '', branch: i.branch,
+            items: i.lineItems, invoice: i));
+        continue;
+      }
+      final rec = _received(i);
+      final bal = _invBalance(i);
+      out.add(TxnRow(
+        date: d,
+        ref: i.invoiceNo,
+        party: _partyOfInv(i),
+        type: 'Sale',
+        total: i.displayAmount,
+        paymentType: i.payments.isNotEmpty ? i.payments.last.method : i.paymentMode,
+        received: rec,
+        balance: bal,
+        status: i.effectiveStatus == 'Overdue' ? 'Overdue' : st(i.displayAmount, rec, bal),
+        description: i.notes ?? '',
+        branch: i.branch,
+        cashIn: rec,
+        items: i.lineItems,
+        invoice: i,
+      ));
+    }
+    for (final x in _paymentIns) {
+      final d = _parse(x.paymentDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(TxnRow(
+          date: d, ref: x.referenceNumber, party: x.customerName, type: 'Payment-In', total: x.amount,
+          paymentType: x.paymentMode, received: x.amount, status: 'Paid', description: x.notes,
+          branch: x.branch, cashIn: x.advanceAmount));
+    }
+    for (final p in _purchases) {
+      final d = _parse(p.purchaseDate) ?? p.createdAt;
+      if (d == null) continue;
+      final b = due(p.description ?? '', 'Balance due in Vyapar');
+      final paid = (p.displayAmount - b).clamp(0, double.infinity).toDouble();
+      out.add(TxnRow(
+          date: d, ref: p.invoiceNumber, party: p.displayVendorName, type: 'Purchase', total: p.displayAmount,
+          paymentType: p.paymentType, paid: paid, balance: b, status: st(p.displayAmount, paid, b),
+          description: p.description ?? '', branch: p.branch, cashOut: paid, items: p.lineItems, purchase: p));
+    }
+    for (final x in _paymentOuts) {
+      final d = _parse(x.paymentDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(TxnRow(
+          date: d, ref: x.referenceNumber, party: x.vendorName, type: 'Payment-Out', total: x.amount,
+          paymentType: x.paymentMode, paid: x.amount, status: 'Paid', branch: x.branch, cashOut: x.amount));
+    }
+    for (final x in _saleReturns) {
+      final d = _parse(x.returnDate) ?? x.createdAt;
+      if (d == null) continue;
+      final b = due(x.reason, 'Balance to pay');
+      final paid = (x.amount - b).clamp(0, double.infinity).toDouble();
+      out.add(TxnRow(
+          date: d, ref: x.referenceInvoice, party: x.customerName,
+          type: x.referenceInvoice.startsWith('CN-') ? 'Credit Note' : 'Sale Return', total: x.amount,
+          paid: paid, balance: b, status: st(x.amount, paid, b), description: x.reason, branch: x.branch,
+          cashOut: paid));
+    }
+    for (final x in _purchaseReturns) {
+      final d = _parse(x.returnDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(TxnRow(
+          date: d, ref: x.referenceInvoice, party: x.vendorName, type: 'Purchase Return', total: x.amount,
+          received: x.amount, status: 'Paid', branch: x.branch, cashIn: x.amount));
+    }
+    for (final x in _expenses) {
+      final d = _parse(x.expenseDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(TxnRow(
+          date: d, ref: '', party: x.paidTo, category: x.category, type: 'Expense', total: x.amount,
+          paid: x.amount, status: 'Paid', branch: x.branch, cashOut: x.amount));
+    }
+    for (final e in _estimates) {
+      final d = e.estimateDateTime ?? e.addedAt;
+      if (d == null) continue;
+      out.add(TxnRow(
+          date: d, ref: e.referenceNo, party: e.partyName, type: 'Estimate', total: e.grandTotal,
+          status: e.status, description: e.notes ?? '', branch: e.branch, items: e.lineItems));
+    }
+    return out;
+  }
+
+  /// Purchase price of an item: New Product (by id, else name), else the
+  /// last purchase price of that item name. (0, false) when unknown.
+  (double, bool) _costOf(String? productId, String name) {
+    final np = (productId != null ? _npById[productId] : null) ?? _npByName[_k(name)];
+    // 1. Vyapar's own cost (Stock Summary import), like Vyapar's profit.
+    if (_vyCost.isNotEmpty) {
+      for (final n in [name, name.split(' - ').first, np?.productName ?? '']) {
+        final c = _vyCost[VyaparItemCostService.key(n)];
+        if (n.trim().isNotEmpty && c != null) return (c, true);
+      }
+    }
+    if (np != null && np.purchaseCost > 0) return (np.purchaseCost, true);
+    final last = _lastPurchasePrice[_k(name)];
+    if (last != null && last > 0) return (last, true);
+    return (0.0, false);
+  }
+
+  Future<void> _importVyaparCosts() async {
+    final saved = await VyaparItemCostDialog.show(context);
+    if (!saved) return;
+    try {
+      _vyCost = await VyaparItemCostService.getCosts(forceRefresh: true);
+      if (mounted) setState(() {});
+    } catch (e) {
+      _snack('Could not reload item costs: $e', error: true);
+    }
+  }
+
+  /// One Bill Wise Profit row per sale invoice (cancelled ones left out).
+  List<BillProfitRow> _billProfitRows() {
+    final out = <BillProfitRow>[];
+    for (final i in _invoices) {
+      if (i.status == 'Cancelled') continue;
+      final d = i.purchaseDateTime ?? i.addedAt;
+      if (d == null) continue;
+      final total = i.displayAmount;
+      // Same as Vyapar: only the items' GST is taken out — the GST on
+      // shipping stays in the profit.
+      final tax = i.totalTax;
+      final lines = <BillProfitLine>[];
+      if (i.lineItems.isNotEmpty) {
+        for (final li in i.lineItems) {
+          final (c, known) = _costOf(li.newProductId, li.description);
+          lines.add(BillProfitLine(
+            name: li.description,
+            qty: li.quantity,
+            saleAmount: li.taxableAmount,
+            tax: li.taxAmount,
+            unitCost: li.unitPrice < 0 ? 0 : c, // "Discount / Round off" lines have no cost
+            costKnown: li.unitPrice < 0 || known,
+          ));
+        }
+      } else {
+        final qty = i.quantity <= 0 ? 1 : i.quantity;
+        final (c, known) = _costOf(null, i.productName);
+        lines.add(BillProfitLine(
+          name: i.productName.isEmpty ? 'Sale' : i.productName,
+          qty: qty,
+          saleAmount: total - tax,
+          tax: tax,
+          unitCost: c,
+          costKnown: known,
+        ));
+      }
+      final itemsNet = lines.fold(0.0, (s, l) => s + l.saleAmount);
+      out.add(BillProfitRow(
+        date: d,
+        invoiceNo: i.invoiceNo,
+        party: _partyOfInv(i),
+        total: total,
+        tax: tax,
+        otherCharges: total - tax - itemsNet,
+        lines: lines,
+        branch: i.branch,
+      ));
+    }
+    return out;
+  }
+
+  /// Profit & Loss figures for any period / firm (Vyapar layout).
+  PnlData _pnl(DateTime from, DateTime to, String? branch) {
+    final f = DateTime(from.year, from.month, from.day);
+    final t = DateTime(to.year, to.month, to.day);
+    bool firm(String? b) => branch == null || normalizeBranch(b) == branch;
+    int where(DateTime? d) {
+      if (d == null) return -2;
+      final x = DateTime(d.year, d.month, d.day);
+      return x.isBefore(f) ? -1 : (x.isAfter(t) ? 1 : 0); // -1 before, 0 in, 1 after
+    }
+
+    double sale = 0, gstPay = 0, cogsIn = 0, cogsAfter = 0;
+    for (final i in _invoices) {
+      if (i.status == 'Cancelled' || !firm(i.branch)) continue;
+      final w = where(i.purchaseDateTime ?? i.addedAt);
+      if (w < 0 && w != -1) continue;
+      double cogs = 0;
+      if (i.lineItems.isNotEmpty) {
+        for (final li in i.lineItems) {
+          if (li.unitPrice < 0) continue;
+          cogs += _costOf(li.newProductId, li.description).$1 * li.quantity;
+        }
+      } else {
+        cogs += _costOf(null, i.productName).$1 * (i.quantity <= 0 ? 1 : i.quantity);
+      }
+      if (w == 0) {
+        sale += i.displayAmount;
+        gstPay += i.totalTax + i.shippingTaxAmount;
+        cogsIn += cogs;
+      } else if (w == 1) {
+        cogsAfter += cogs;
+      }
+    }
+    double purchase = 0, gstRec = 0, purNetIn = 0, purNetAfter = 0;
+    for (final p in _purchases) {
+      if (!firm(p.branch)) continue;
+      final w = where(_parse(p.purchaseDate) ?? p.createdAt);
+      if (w == 0) {
+        purchase += p.displayAmount;
+        gstRec += p.totalTax;
+        purNetIn += p.subtotal;
+      } else if (w == 1) {
+        purNetAfter += p.subtotal;
+      }
+    }
+    double credit = 0, debit = 0, exp = 0;
+    for (final x in _saleReturns) {
+      if (firm(x.branch) && where(_parse(x.returnDate) ?? x.createdAt) == 0) credit += x.amount;
+    }
+    for (final x in _purchaseReturns) {
+      if (firm(x.branch) && where(_parse(x.returnDate) ?? x.createdAt) == 0) debit += x.amount;
+    }
+    for (final x in _expenses) {
+      if (firm(x.branch) && where(_parse(x.expenseDate) ?? x.createdAt) == 0) exp += x.amount;
+    }
+    // Stock value today, worked back to the "To" and "From" dates.
+    double now = 0;
+    for (final np in _newProducts) {
+      if (!firm(np.branch) || np.quantity <= 0) continue;
+      now += np.quantity * np.purchaseCost;
+    }
+    final closing = (now - purNetAfter + cogsAfter).clamp(0, double.infinity).toDouble();
+    final opening = (closing - purNetIn + cogsIn).clamp(0, double.infinity).toDouble();
+    return PnlData(
+      sale: sale,
+      creditNote: credit,
+      purchase: purchase,
+      debitNote: debit,
+      gstPayable: gstPay,
+      gstReceivable: gstRec,
+      openingStock: opening,
+      closingStock: closing,
+      indirectExpenses: exp,
+    );
+  }
+
+  /// Every party with its details (Customers) and balance — All parties /
+  /// Parties page.
+  List<PartyListRow> _partyListRows() {
+    final cust = <String, CustomerDetails>{for (final c in _customers) _k(c.name): c};
+    final rows = <PartyListRow>[];
+    for (final e in _partyBalances().entries) {
+      final c = cust[e.key];
+      final net = e.value.receivable - e.value.payable;
+      rows.add(PartyListRow(
+        name: e.value.name,
+        email: c?.email ?? '',
+        phone: e.value.phone.isNotEmpty ? e.value.phone : (c?.phone ?? ''),
+        address: c?.billingAddress ?? '',
+        gstin: c?.gstin ?? '',
+        receivable: net > 0 ? net : 0,
+        payable: net < 0 ? -net : 0,
+      ));
+    }
+    return rows;
+  }
+
+  /// Item lines for Party Report By Item (sale / purchase / returns).
+  List<PartyItemLine> _partyItemLines() {
+    String cat(String? id, String name) {
+      final np = (id != null ? _npById[id] : null) ?? _npByName[_k(name)];
+      final c = np?.category.trim() ?? '';
+      return c.isEmpty ? 'Uncategorised' : c;
+    }
+
+    final out = <PartyItemLine>[];
+    for (final i in _invoices) {
+      if (i.status == 'Cancelled') continue;
+      final d = i.purchaseDateTime ?? i.addedAt;
+      if (d == null) continue;
+      final party = _partyOfInv(i);
+      if (i.lineItems.isNotEmpty) {
+        for (final li in i.lineItems) {
+          if (li.description == 'Discount / Round off') continue;
+          out.add(PartyItemLine(
+              date: d, party: party, item: li.description, category: cat(li.newProductId, li.description),
+              isSale: true, qty: li.quantity.toDouble(), amount: li.lineTotal, branch: i.branch));
+        }
+      } else if (i.productName.trim().isNotEmpty) {
+        out.add(PartyItemLine(
+            date: d, party: party, item: i.productName, category: cat(null, i.productName),
+            isSale: true, qty: i.quantity.toDouble(), amount: i.displayAmount, branch: i.branch));
+      }
+    }
+    for (final p in _purchases) {
+      final d = _parse(p.purchaseDate) ?? p.createdAt;
+      if (d == null) continue;
+      if (p.lineItems.isNotEmpty) {
+        for (final li in p.lineItems) {
+          if (li.description == 'Discount / Round off') continue;
+          out.add(PartyItemLine(
+              date: d, party: p.displayVendorName, item: li.description, category: cat(li.newProductId, li.description),
+              isSale: false, qty: li.quantity.toDouble(), amount: li.lineTotal, branch: p.branch));
+        }
+      } else {
+        out.add(PartyItemLine(
+            date: d, party: p.displayVendorName, item: p.productName, category: cat(null, p.productName),
+            isSale: false, qty: p.quantity.toDouble(), amount: p.displayAmount, branch: p.branch));
+      }
+    }
+    for (final x in _saleReturns) {
+      final d = _parse(x.returnDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(PartyItemLine(
+          date: d, party: x.customerName, item: x.productName, category: cat(null, x.productName),
+          isSale: true, qty: -x.quantity.toDouble(), amount: -x.amount, branch: x.branch));
+    }
+    for (final x in _purchaseReturns) {
+      final d = _parse(x.returnDate) ?? x.createdAt;
+      if (d == null) continue;
+      out.add(PartyItemLine(
+          date: d, party: x.vendorName, item: x.productName, category: cat(null, x.productName),
+          isSale: false, qty: -x.quantity.toDouble(), amount: -x.amount, branch: x.branch));
+    }
+    return out;
+  }
+
   final DiscFilter _discFilter = DiscFilter();
   final SerialFilter _serialFilter = SerialFilter();
 
@@ -3452,6 +4152,351 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
     if (r.id == 'bank') {
       return BankStatementPanel(initialFrom: _from, initialTo: _to);
     }
+    // "Sale Purchase By Party Group" → same screen, grouped (all "General").
+    if (r.id == 'partygroup') {
+      return SalePurchasePartyView(
+        key: const ValueKey('sale-purchase-group'),
+        byGroup: true,
+        txns: _allTxnRows(),
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+      );
+    }
+    // "Sale Purchase By Party" → Vyapar-style, with Import from Vyapar.
+    if (r.id == 'salepurchaseparty') {
+      return SalePurchasePartyView(
+        key: const ValueKey('sale-purchase-party'),
+        txns: _allTxnRows(),
+        parties: _partyListRows(),
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+      );
+    }
+    // "Party Report By Item" → Vyapar-style, with Import from Vyapar.
+    if (r.id == 'partyitem') {
+      return PartyItemView(
+        key: const ValueKey('party-item'),
+        lines: _partyItemLines(),
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+      );
+    }
+    // "All parties" → Vyapar-style list, with Import from Vyapar.
+    if (r.id == 'allparties') {
+      final rows = _partyListRows();
+      return AllPartiesView(
+        key: const ValueKey('all-parties'),
+        rows: rows,
+        txns: _allTxnRows(),
+        onCustomersChanged: () => _load(force: true),
+        firmPicker: Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(border: Border.all(color: kBorder), borderRadius: BorderRadius.circular(4)),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<String>(
+              value: _branch ?? '',
+              dropdownColor: Colors.white,
+              style: const TextStyle(color: kText, fontSize: 13),
+              iconEnabledColor: kText,
+              items: [
+                const DropdownMenuItem(value: '', child: Text('All Firms', style: TextStyle(color: kText))),
+                for (final e in kBranchOptions.entries)
+                  if (e.key != null)
+                    DropdownMenuItem(value: e.key!, child: Text(e.value, style: const TextStyle(color: kText))),
+              ],
+              onChanged: (v) => setState(() => _branch = (v == null || v.isEmpty) ? null : v),
+            ),
+          ),
+        ),
+      );
+    }
+    // "Party wise Profit & Loss" → Vyapar-style, with Import from Vyapar.
+    if (r.id == 'partypnl') {
+      final phones = <String, String>{};
+      String k(String s) => s.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+      for (final c in _customers) {
+        if ((c.phone ?? '').trim().isNotEmpty) phones.putIfAbsent(k(c.name), () => c.phone!.trim());
+      }
+      for (final i in _invoices) {
+        final ph = (i.customer?.phone ?? '').trim();
+        if (ph.isNotEmpty) phones.putIfAbsent(k(_partyOfInv(i)), () => ph);
+      }
+      return PartyWiseProfitView(
+        key: const ValueKey('party-wise-profit'),
+        bills: _billProfitRows(),
+        phones: phones,
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+      );
+    }
+    // "Party Statement" → Vyapar-style statement (Vyapar / Accounting view).
+    if (r.id == 'partystatement') {
+      return PartyStatementView(
+        key: const ValueKey('party-statement'),
+        rows: _allTxnRows(),
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+        initialParty: _party,
+      );
+    }
+    // "Stock summary" (New Products) → Vyapar-style list. The Inventory
+    // source keeps the old table (it has the New Products / Inventory switch).
+    if (r.id == 'stocksummary' && !_stockFromInventory) {
+      return StockSummaryView(
+        key: const ValueKey('stock-summary'),
+        products: _newProducts,
+        initialBranch: _branch,
+        onShowInventory: () => setState(() => _stockFromInventory = true),
+        onReload: () => _load(force: true),
+      );
+    }
+    // "Profit & Loss" → Vyapar-style report (Vyapar / Accounting view).
+    if (r.id == 'pnl') {
+      return ProfitLossView(
+        key: const ValueKey('profit-loss'),
+        compute: _pnl,
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+      );
+    }
+    // "Bill Wise Profit" → Vyapar-style profit on sale invoices.
+    if (r.id == 'billprofit') {
+      return BillWiseProfitView(
+        key: const ValueKey('bill-wise-profit'),
+        rows: _billProfitRows(),
+        vyaparCostsDate: _vyCost.isEmpty ? null : VyaparItemCostService.lastImport,
+        onImportCosts: _importVyaparCosts,
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+      );
+    }
+    // "All Transactions" → Vyapar-style list + Vyapar-format Excel.
+    if (r.id == 'alltxn') {
+      return AllTransactionsView(
+        key: const ValueKey('all-transactions'),
+        rows: _allTxnRows(),
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+      );
+    }
+    // "Day book" → Vyapar-style Day Book (one date, money in / out).
+    if (r.id == 'daybook') {
+      return DayBookView(
+        key: const ValueKey('day-book'),
+        rows: _dayBookRows(),
+        initialDate: DateTime.now(),
+        initialBranch: _branch,
+      );
+    }
+    // "Purchase" → Vyapar-style Purchase Bills screen with Import from Vyapar.
+    if (r.id == 'purchase') {
+      return PurchaseBillsReportView(
+        key: const ValueKey('purchase-bills-report'),
+        purchases: _purchases,
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+        onReload: _reloadPurchases,
+      );
+    }
+    // "Sale" → Vyapar-style Sale Invoices screen (own filters, column
+    // filters, Import from Vyapar, Excel / PDF / Print).
+    if (r.id == 'sale') {
+      return SaleInvoicesReportView(
+        key: const ValueKey('sale-invoices-report'),
+        invoices: _invoices,
+        saleReturns: _saleReturns,
+        initialFrom: _from,
+        initialTo: _to,
+        initialBranch: _branch,
+        onReload: _reloadSales,
+      );
+    }
+    // "GSTR 1" → the app table, plus Import from Vyapar (App / Vyapar switch).
+    if (r.id == 'gstr1') {
+      return Gstr1View(key: const ValueKey('gstr1'), appChild: _genericPanel(r));
+    }
+    // "GSTR 3B" → the app table, plus Import from Vyapar.
+    if (r.id == 'gstr3b') {
+      return Gstr3bView(key: const ValueKey('gstr3b'), appChild: _genericPanel(r));
+    }
+    // "Item Report By Party" / "Item Wise Profit And Loss" → Import from Vyapar.
+    if (r.id == 'itemparty' || r.id == 'itempnl') {
+      final pnl = r.id == 'itempnl';
+      return VyaparSheetsView(
+        key: ValueKey(r.id),
+        appChild: _genericPanel(r),
+        docId: pnl ? 'item_pnl' : 'item_party',
+        title: r.title,
+        cards: pnl ? _itemPnlCards : _itemPartyCards,
+      );
+    }
+    // "SAC Report" → the app table, plus Import from Vyapar.
+    if (r.id == 'sac') {
+      return VyaparSheetsView(
+        key: const ValueKey('sac'),
+        appChild: _genericPanel(r),
+        docId: 'sac',
+        title: 'SAC Report',
+        headKey: 'sac',
+        cards: _sacCards,
+      );
+    }
+    // "Stock Detail" → the app table, plus Import from Vyapar.
+    if (r.id == 'stockdetail') {
+      return VyaparSheetsView(
+        key: const ValueKey('stockdetail'),
+        appChild: _genericPanel(r),
+        docId: 'stock_detail',
+        title: 'Stock Detail',
+        headKey: 'item code',
+        cards: _stockDetailCards,
+      );
+    }
+    // "Sale Summary By HSN" → the app table, plus Import from Vyapar.
+    if (r.id == 'hsn') {
+      return VyaparSheetsView(
+        key: const ValueKey('hsn'),
+        appChild: _genericPanel(r),
+        docId: 'hsn',
+        title: 'Sale Summary By HSN',
+        headKey: 'hsn',
+        cards: _hsnCards,
+      );
+    }
+    return _genericPanel(r);
+  }
+
+  /// Sum of a column (by header text) in the first sheet that has it.
+  /// Returns (rows, sum) or null when no header matches.
+  (int, double)? _vyCol(List<VySheet> sheets, bool Function(String h) test) {
+    for (final sh in sheets) {
+      final hi = sh.headerWhere(test);
+      if (hi < 0) continue;
+      final head = sh.rows[hi];
+      final norm = VyaparSaleImportService.normName;
+      final k = head.indexWhere((c) => test(norm(c)));
+      final data = sh.rowsAfter(hi).where((r) => r.any((c) => c.isNotEmpty)).toList();
+      final sum = data.fold(0.0, (a, r) => a + (k < r.length ? VyaparSaleImportService.parseNum(r[k]) : 0));
+      return (data.length, sum);
+    }
+    return null;
+  }
+
+  /// Cards for the imported Vyapar "Item Wise Profit And Loss" Excel.
+  List<VyCard> _itemPnlCards(List<VySheet> sheets) {
+    const dark = Color(0xFF1F2937);
+    final profit = _vyCol(sheets, (h) => h.contains('profit'));
+    final sale = _vyCol(sheets, (h) => h == 'sale' || h.startsWith('sale amount'));
+    final purchase = _vyCol(sheets, (h) => h == 'purchase' || h.startsWith('purchase amount'));
+    return [
+      if (profit != null) ('Items', '${profit.$1}', dark),
+      if (sale != null) ('Sale', _money(sale.$2), dark),
+      if (purchase != null) ('Purchase', _money(purchase.$2), dark),
+      if (profit != null)
+        ('Net Profit / Loss', _money(profit.$2), profit.$2 < 0 ? const Color(0xFFE5484D) : const Color(0xFF0E9F6E)),
+    ];
+  }
+
+  /// Cards for the imported Vyapar "Item Report By Party" Excel.
+  List<VyCard> _itemPartyCards(List<VySheet> sheets) {
+    const dark = Color(0xFF1F2937);
+    final saleQ = _vyCol(sheets, (h) => h.contains('sale') && (h.contains('qty') || h.contains('quantity')));
+    final saleA = _vyCol(sheets, (h) => h.contains('sale') && h.contains('amount'));
+    final purQ = _vyCol(sheets, (h) => h.contains('purchase') && (h.contains('qty') || h.contains('quantity')));
+    final purA = _vyCol(sheets, (h) => h.contains('purchase') && h.contains('amount'));
+    String q(double v) => v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
+    return [
+      if (saleA != null) ('Parties', '${saleA.$1}', dark),
+      if (saleQ != null) ('Sale Qty', q(saleQ.$2), dark),
+      if (saleA != null) ('Sale Amount', _money(saleA.$2), const Color(0xFF0E9F6E)),
+      if (purQ != null) ('Purchase Qty', q(purQ.$2), dark),
+      if (purA != null) ('Purchase Amount', _money(purA.$2), const Color(0xFFE5484D)),
+    ];
+  }
+
+  /// Cards for the imported Vyapar "SAC Wise Summary Report" Excel.
+  /// Sheets: Sale Summary, Sale Item Details, Estimate Summary, Estimate Item Details.
+  /// Summary columns: SAC. | Total Value | Taxable Value | IGST | CGST | SGST ...
+  List<VyCard> _sacCards(List<VySheet> sheets) {
+    const dark = Color(0xFF1F2937);
+    double col(List<List<String>> rows, int k) =>
+        rows.fold(0.0, (a, r) => a + (k < r.length ? VyaparSaleImportService.parseNum(r[k]) : 0));
+    VySheet? find(String key) {
+      for (final sh in sheets) {
+        if (VyaparSaleImportService.normName(sh.name) == key) return sh;
+      }
+      return null;
+    }
+    final sale = (find('sale summary') ?? sheets.first).dataAfter('sac');
+    final saleItems = find('sale item details')?.dataAfter('sac') ?? const <List<String>>[];
+    final est = find('estimate summary')?.dataAfter('sac') ?? const <List<String>>[];
+    final tax = col(sale, 3) + col(sale, 4) + col(sale, 5);
+    return [
+      ('SAC codes', '${sale.length}', dark),
+      ('Service items', '${saleItems.length}', dark),
+      ('Sale Value', _money(col(sale, 1)), const Color(0xFF0E9F6E)),
+      ('Taxable Value', _money(col(sale, 2)), dark),
+      ('Tax', _money(tax), const Color(0xFF2F6FE4)),
+      if (est.isNotEmpty) ('Estimate Value', _money(col(est, 1)), const Color(0xFFB7791F)),
+    ];
+  }
+
+  /// Cards for the imported Vyapar "Stock Detail Report" Excel.
+  /// Item Code | Item Name | Unit | Category | Begining Quantity | Quantity In |
+  /// Purchase Amount | Quantity Out | Sale Amount | Closing Quantity
+  List<VyCard> _stockDetailCards(List<VySheet> sheets) {
+    if (sheets.isEmpty) return const [];
+    const dark = Color(0xFF1F2937);
+    final rows = sheets.first
+        .dataAfter('item code')
+        .where((r) => !(r.length > 1 && r[1].trim().toLowerCase() == 'total'))
+        .toList();
+    double col(int k) => rows.fold(0.0, (a, r) => a + (k < r.length ? VyaparSaleImportService.parseNum(r[k]) : 0));
+    String q(double v) => v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+    return [
+      ('Items', '${rows.length}', dark),
+      ('Opening Qty', q(col(4)), dark),
+      ('Qty In', q(col(5)), const Color(0xFF0E9F6E)),
+      ('Purchase Amount', _money(col(6)), const Color(0xFF0E9F6E)),
+      ('Qty Out', q(col(7)), const Color(0xFFE5484D)),
+      ('Sale Amount', _money(col(8)), const Color(0xFFE5484D)),
+      ('Closing Qty', q(col(9)), const Color(0xFF2F6FE4)),
+    ];
+  }
+
+  /// Cards for the imported Vyapar "Sale Summary by HSN" Excel.
+  /// HSN sheet: HSN. | Total Value | Taxable Value | IGST | CGST | SGST | CESS ...
+  List<VyCard> _hsnCards(List<VySheet> sheets) {
+    if (sheets.isEmpty) return const [];
+    double col(List<List<String>> rows, int k) =>
+        rows.fold(0.0, (a, r) => a + (k < r.length ? VyaparSaleImportService.parseNum(r[k]) : 0));
+    final hsn = sheets.first.dataAfter('hsn');
+    final items = sheets.length > 1 ? sheets[1].dataAfter('hsn') : const <List<String>>[];
+    final igst = col(hsn, 3), cgst = col(hsn, 4), sgst = col(hsn, 5);
+    return [
+      ('HSN codes', '${hsn.length}', const Color(0xFF1F2937)),
+      ('Items', '${items.length}', const Color(0xFF1F2937)),
+      ('Total Value', _money(col(hsn, 1)), const Color(0xFF1F2937)),
+      ('Taxable Value', _money(col(hsn, 2)), const Color(0xFF1F2937)),
+      ('IGST', _money(igst), const Color(0xFF2F6FE4)),
+      ('CGST', _money(cgst), const Color(0xFF2F6FE4)),
+      ('SGST', _money(sgst), const Color(0xFF2F6FE4)),
+      ('Total Tax', _money(igst + cgst + sgst), const Color(0xFFE5484D)),
+    ];
+  }
+
+  /// The standard report table (title, filters, cards, rows, Pdf / xls).
+  Widget _genericPanel(_RDef r) {
     final out = _build(r);
     final isBs = out.bsLeft != null;
     final q = _rowSearch.trim().toLowerCase();
@@ -3658,7 +4703,16 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
   }
 
   // ── Balance Sheet: two columns, open/close sections ─────────────────────
-  final Set<String> _bsClosed = <String>{};
+  // Sections that start closed (like Vyapar); tap to open.
+  final Set<String> _bsClosed = <String>{
+    "L/Capital Account/Owner's Equity",
+    'L/Current Liabilities/Outward Duties & Taxes',
+    'R/Current Assets/Sundry Debtors',
+    'R/Current Assets/Input Duties & Taxes',
+    'R/Current Assets/Bank Accounts',
+    'R/Current Assets/Cash Accounts',
+    'R/Current Assets/Other Current Assets',
+  };
 
   static String _bsAmt(double v) {
     if (v.abs() < 0.005) return '0';
@@ -3743,11 +4797,52 @@ class _DetailsReportsScreenState extends State<DetailsReportsScreen> {
       final twoCol = c.maxWidth >= 720;
       final l = _bsSide('L', left, 'Total Equities & Liabilities', lt);
       final r = _bsSide('R', right, 'Total Assets', rt);
+      final showVy = _bsVyapar && _vyBs != null;
+      Widget chip(String label, bool vy) => Padding(
+        padding: const EdgeInsets.only(left: 8),
+        child: ChoiceChip(
+          label: Text(label,
+              style: TextStyle(
+                  color: (showVy == vy) ? Colors.white : ((vy && _vyBs == null) ? kSub : kText),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600)),
+          selected: showVy == vy,
+          selectedColor: kBlue,
+          backgroundColor: kHeaderBg,
+          disabledColor: kHeaderBg, // "Vyapar (not imported)" stays readable
+          side: const BorderSide(color: kBorder),
+          showCheckmark: false,
+          onSelected: (vy && _vyBs == null) ? null : (_) => setState(() => _bsVyapar = vy),
+        ),
+      );
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-          child: Text('Balance Sheet as on $asOn',
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kText)),
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            runSpacing: 8,
+            children: [
+              Text(showVy ? '${_vyBs!.title}  (Vyapar)' : 'Balance Sheet as on $asOn',
+                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kText)),
+              Row(mainAxisSize: MainAxisSize.min, children: [
+                chip('App data', false),
+                chip(_vyBs == null ? 'Vyapar (not imported)' : 'Vyapar (imported)', true),
+                const SizedBox(width: 10),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: kBlue,
+                    backgroundColor: const Color(0xFFE6F0FB),
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  ),
+                  onPressed: _importVyaparBalanceSheet,
+                  icon: const Icon(Icons.upload_file_rounded, size: 18),
+                  label: const Text('Import from Vyapar', style: TextStyle(fontWeight: FontWeight.w600)),
+                ),
+              ]),
+            ],
+          ),
         ),
         Expanded(
           child: twoCol

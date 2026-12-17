@@ -450,25 +450,25 @@ class _AllPartiesViewState extends State<AllPartiesView> {
               if (_selected != null)
                 Expanded(child: _partyPage(rows))
               else
-                Expanded(
-                  child: LayoutBuilder(builder: (context, c) {
-                    final w = c.maxWidth < 900 ? 900.0 : c.maxWidth;
-                    return SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: SizedBox(
-                        width: w,
-                        child: Column(children: [
-                          _header(),
-                          Expanded(
-                            child: rows.isEmpty
-                                ? const Center(child: Text('No parties', style: TextStyle(color: kSub)))
-                                : ListView.builder(itemCount: rows.length, itemBuilder: (_, i) => _row(rows[i], i)),
-                          ),
-                        ]),
-                      ),
-                    );
-                  }),
-                ),
+              Expanded(
+                child: LayoutBuilder(builder: (context, c) {
+                  final w = c.maxWidth < 900 ? 900.0 : c.maxWidth;
+                  return SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SizedBox(
+                      width: w,
+                      child: Column(children: [
+                        _header(),
+                        Expanded(
+                          child: rows.isEmpty
+                              ? const Center(child: Text('No parties', style: TextStyle(color: kSub)))
+                              : ListView.builder(itemCount: rows.length, itemBuilder: (_, i) => _row(rows[i], i)),
+                        ),
+                      ]),
+                    ),
+                  );
+                }),
+              ),
               Container(
                 decoration: const BoxDecoration(border: Border(top: BorderSide(color: kBorder))),
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -872,21 +872,21 @@ class _AllPartiesViewState extends State<AllPartiesView> {
         _txSearch.clear();
       }),
       child: Container(
-        height: 40,
-        decoration: BoxDecoration(
-          color: i.isOdd ? const Color(0xFFFAFBFD) : Colors.white,
-          border: const Border(bottom: BorderSide(color: Color(0xFFEEF1F5))),
-        ),
-        child: Row(children: [
-          cell(0, '${i + 1}', color: kSub),
-          cell(1, r.name),
-          cell(2, r.email.isEmpty ? '---' : r.email, color: r.email.isEmpty ? kSub : kText),
-          cell(3, r.phone.isEmpty ? '---' : r.phone, color: r.phone.isEmpty ? kSub : kText),
-          cell(4, _money.format(r.receivable), color: kGreen),
-          cell(5, r.payable.abs() < 0.005 ? '---' : _money.format(r.payable), color: r.payable > 0.005 ? kRed : kSub),
-          cell(6, x.$2 == null ? '---' : _money.format(x.$2!), color: kSub),
-        ]),
+      height: 40,
+      decoration: BoxDecoration(
+        color: i.isOdd ? const Color(0xFFFAFBFD) : Colors.white,
+        border: const Border(bottom: BorderSide(color: Color(0xFFEEF1F5))),
       ),
+      child: Row(children: [
+        cell(0, '${i + 1}', color: kSub),
+        cell(1, r.name),
+        cell(2, r.email.isEmpty ? '---' : r.email, color: r.email.isEmpty ? kSub : kText),
+        cell(3, r.phone.isEmpty ? '---' : r.phone, color: r.phone.isEmpty ? kSub : kText),
+        cell(4, _money.format(r.receivable), color: kGreen),
+        cell(5, r.payable.abs() < 0.005 ? '---' : _money.format(r.payable), color: r.payable > 0.005 ? kRed : kSub),
+        cell(6, x.$2 == null ? '---' : _money.format(x.$2!), color: kSub),
+      ]),
+    ),
     );
     return tip.isEmpty ? row : Tooltip(message: tip, waitDuration: const Duration(milliseconds: 600), child: row);
   }

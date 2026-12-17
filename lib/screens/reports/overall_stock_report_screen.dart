@@ -21,6 +21,7 @@ import 'package:cda_inventory/services/stock_summary_report_service.dart';
 import 'package:cda_inventory/services/excel_export_service.dart';
 import 'package:cda_inventory/services/pdf_export_service.dart';
 import 'package:cda_inventory/screens/new_products/new_product_detail_screen.dart';
+import 'package:cda_inventory/widgets/reports/branch_filter_bar.dart';
 
 enum _Level { all, high, inStock, low, out }
 
@@ -734,10 +735,11 @@ class _OverallStockReportScreenState extends State<OverallStockReportScreen> {
   static const List<(String, double, bool)> _cols = [
     // title, width, right-aligned
     ('#', 44, true),
-    ('Product', 240, false),
+    ('Product', 260, false),
     ('Category', 140, false),
     ('Serial Nos', 220, false),
     ('Qty', 60, true),
+    ('Unit', 60, false),
     ('Purchase Price', 120, true),
     ('Sale Price', 115, true),
     ('GST %', 64, true),
@@ -869,18 +871,19 @@ class _OverallStockReportScreenState extends State<OverallStockReportScreen> {
                                 ? Colors.grey.shade500
                                 : Colors.black87),
                         cell(4, '${p.quantity}', color: qtyColor, bold: true),
-                        cell(5, '₹ ${_money.format(p.purchaseCost)}'),
-                        cell(6, '₹ ${_money.format(p.salePrice)}'),
-                        cell(7, p.gstRate <= 0
+                        cell(5, p.unit.trim().isEmpty ? '-' : p.unit.trim()),
+                        cell(6, '₹ ${_money.format(p.purchaseCost)}'),
+                        cell(7, '₹ ${_money.format(p.salePrice)}'),
+                        cell(8, p.gstRate <= 0
                             ? '-'
                             : '${p.gstRate % 1 == 0 ? p.gstRate.toStringAsFixed(0) : p.gstRate}%'),
-                        cell(8,
+                        cell(9,
                             '₹ ${_money.format(NewProductService.stockValueOf(p))}',
                             bold: true),
-                        cell(9,
+                        cell(10,
                             '₹ ${_money.format(StockSummaryReportService.saleValueOf(p))}'),
-                        cell(10, '', child: statusPill(p)),
-                        cell(11, p.branch.isEmpty ? '-' : p.branch),
+                        cell(11, '', child: statusPill(p)),
+                        cell(12, p.branch.isEmpty ? '-' : branchDisplayName(p.branch)),
                       ]);
                     }),
                   ),
@@ -897,9 +900,9 @@ class _OverallStockReportScreenState extends State<OverallStockReportScreen> {
                             ? 'TOTAL'
                             : i == 4
                             ? '$qty'
-                            : i == 8
-                            ? '₹ ${_money.format(value)}'
                             : i == 9
+                            ? '₹ ${_money.format(value)}'
+                            : i == 10
                             ? '₹ ${_money.format(saleValue)}'
                             : '',
                         bold: true,

@@ -14,6 +14,7 @@ import 'package:pdf/widgets.dart' as pw;
 
 import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/services/new_product_service.dart';
+import 'package:cda_inventory/widgets/reports/branch_filter_bar.dart';
 
 class StockSummaryReportService {
   StockSummaryReportService._();
@@ -74,6 +75,7 @@ class StockSummaryReportService {
     'Category',
     'Serial Nos',
     'Qty',
+    'Unit',
     'Purchase Price',
     'Sale Price',
     'GST %',
@@ -83,16 +85,18 @@ class StockSummaryReportService {
     'Branch',
   ];
   static const List<double> _flex = [
-    0.4, 2.6, 1.4, 2.4, 0.6, 1.2, 1.2, 0.7, 1.3, 1.3, 1.0, 1.1,
+    0.4, 2.6, 1.4, 2.4, 0.6, 0.6, 1.2, 1.2, 0.7, 1.3, 1.3, 1.0, 1.1,
   ];
-  static const Set<int> _numCols = {0, 4, 7};
-  static const Set<int> _moneyCols = {5, 6, 8, 9};
+  static const Set<int> _numCols = {0, 4, 8};
+  static const Set<int> _moneyCols = {6, 7, 9, 10};
 
   // Column positions used for colours and totals.
   static const int _cQty = 4;
-  static const int _cValue = 8;
-  static const int _cSaleValue = 9;
-  static const int _cStatus = 10;
+  static const int _cValue = 9;
+  static const int _cSaleValue = 10;
+  static const int _cStatus = 11;
+
+  static String _dash(String v) => v.trim().isEmpty ? '-' : v.trim();
 
   static List<Object> _row(int i, NewProduct p) => [
     i + 1,
@@ -100,13 +104,14 @@ class StockSummaryReportService {
     categoryOf(p),
     p.serialNumbers.isEmpty ? '-' : p.serialNumbers.join(', '),
     p.quantity,
+    _dash(p.unit),
     p.purchaseCost,
     p.salePrice,
     p.gstRate,
     NewProductService.stockValueOf(p),
     saleValueOf(p),
     statusOf(p),
-    p.branch.isEmpty ? '-' : p.branch,
+    p.branch.isEmpty ? '-' : branchDisplayName(p.branch),
   ];
 
   // ═════════════════════════════════════════════════════════════════════

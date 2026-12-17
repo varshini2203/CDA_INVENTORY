@@ -13,6 +13,7 @@ import 'purchase_report_screen.dart';
 import 'new_products_report_screen.dart';
 import 'stock_management_report_screen.dart';
 import 'details_reports_screen.dart';
+import 'overall_stock_report_screen.dart';
 import 'package:cda_inventory/models/purchase.dart';
 import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/models/stock.dart';
@@ -463,6 +464,22 @@ class _ReportsDashboardScreenState extends State<ReportsDashboardScreen>
                     const SizedBox(height: 20),
                     _sectionLabel('DETAILED REPORTS'),
                     const SizedBox(height: 8),
+                    _ReportListTile(
+                      icon: Icons.inventory_rounded,
+                      title: 'Overall Stock Summary',
+                      subtitle: 'New Products stock  ·  serial nos, prices, '
+                          'low / out of stock  ·  PDF & Excel',
+                      color: kTeal,
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                            settings: const RouteSettings(
+                                name: 'Overall Stock Summary Report'),
+                            builder: (_) => OverallStockReportScreen(
+                                initialBranch: _selectedBranch)),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
                     _ReportListTile(
                       icon: Icons.flight_takeoff_rounded,
                       title: 'Drone In / Out',

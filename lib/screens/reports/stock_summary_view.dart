@@ -19,7 +19,6 @@
 import 'dart:typed_data';
 
 import 'package:excel/excel.dart' as xl;
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:pdf/pdf.dart';
@@ -29,8 +28,7 @@ import 'package:printing/printing.dart';
 import 'package:cda_inventory/models/new_product.dart';
 import 'package:cda_inventory/services/excel_export_service.dart';
 import 'package:cda_inventory/services/new_product_service.dart';
-import 'package:cda_inventory/services/vyapar_item_cost_service.dart';
-import 'package:cda_inventory/services/vyapar_stock_import_service.dart';
+import 'package:cda_inventory/widgets/reports/vyapar_stock_import_dialog.dart';
 import 'package:cda_inventory/widgets/reports/branch_filter_bar.dart';
 
 class _Item {
@@ -132,105 +130,14 @@ class _StockSummaryViewState extends State<StockSummaryView> {
 
   // ── Import from Vyapar (Clear & Import) ────────────────────────────────
   Future<void> _import() async {
-    final res = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['xlsx'], withData: true);
-    if (res == null || res.files.isEmpty || res.files.single.bytes == null) return;
-    List<VyItemCost> rows;
+    if (_busy) return;
+    setState(() => _busy = true);
     try {
-      rows = VyaparStockImportService.parse(res.files.single.bytes!);
-    } catch (e) {
-      _snack(e is FormatException ? e.message : 'Could not read the file: $e', error: true);
-      return;
+      final done = await VyaparStockImportDialog.run(context, widget.products);
+      if (done) await widget.onReload?.call();
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
-    final plan = VyaparStockImportService.plan(rows, widget.products);
-    if (!mounted) return;
-    var agreed = false;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
-        Widget line(String l, String v, {Color c = kText, bool bold = false}) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 3),
-          child: Row(children: [
-            Expanded(child: Text(l, style: const TextStyle(color: kSub, fontSize: 13))),
-            Text(v, style: TextStyle(color: c, fontSize: 13, fontWeight: bold ? FontWeight.w700 : FontWeight.w500)),
-          ]),
-        );
-        Widget names(String title, List<String> list) => list.isEmpty
-            ? const SizedBox.shrink()
-            : Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('$title (${list.length})', style: const TextStyle(color: kText, fontSize: 12.5, fontWeight: FontWeight.w700)),
-            const SizedBox(height: 4),
-            Container(
-              constraints: const BoxConstraints(maxHeight: 110),
-              width: double.infinity,
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(color: kHead, borderRadius: BorderRadius.circular(6)),
-              child: SingleChildScrollView(
-                child: Text(list.join('\n'), style: const TextStyle(color: kText, fontSize: 12, height: 1.4)),
-              ),
-            ),
-          ]),
-        );
-        return AlertDialog(
-          backgroundColor: Colors.white,
-          title: const Text('Clear stock & import from Vyapar', style: TextStyle(color: kText, fontSize: 17)),
-          content: SizedBox(
-            width: 520,
-            child: SingleChildScrollView(
-              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                line('Items in Vyapar file', '${plan.rows.length}'),
-                line('Found in app (stock replaced)', '${plan.matched}'),
-                line('New items (will be added)', '${plan.newItems.length}', c: kBlue),
-                line('App items not in file with stock (set to 0)', '${plan.clearedWithStock.length}', c: kRed),
-                const Divider(color: kBorder),
-                line('App now', '${_q(plan.appQty)} qty  ·  ${_money.format(plan.appValue)}'),
-                line('After import (Vyapar)', '${_q(plan.vyQty)} qty  ·  ${_money.format(plan.vyValue)}', c: kGreen, bold: true),
-                names('New items', [for (final r in plan.newItems) '${r.name}  (${_q(r.stockQty)})']),
-                names('Will become 0', [for (final p in plan.clearedWithStock) '${p.productName}  (${p.quantity})']),
-                names('Decimal qty (rounded)', [for (final r in plan.fractional) '${r.name}  ${_q(r.stockQty)} → ${r.stockQty.round()}']),
-                const SizedBox(height: 12),
-                const Text(
-                  'A backup of the old stock (JSON) downloads first. Sales, purchases and bills are not changed — only New Products stock, sale price, purchase price and stock value.',
-                  style: TextStyle(color: kSub, fontSize: 12, height: 1.4),
-                ),
-                const SizedBox(height: 8),
-                InkWell(
-                  onTap: () => setD(() => agreed = !agreed),
-                  child: Row(children: [
-                    Checkbox(
-                      value: agreed,
-                      onChanged: (v) => setD(() => agreed = v ?? false),
-                      activeColor: kRed,
-                      side: const BorderSide(color: kRed, width: 1.5),
-                    ),
-                    const Expanded(
-                      child: Text('Yes, clear the app stock and use the Vyapar stock',
-                          style: TextStyle(color: kText, fontSize: 13, fontWeight: FontWeight.w600)),
-                    ),
-                  ]),
-                ),
-              ]),
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: kRed, disabledBackgroundColor: const Color(0xFFF3B4B6)),
-              onPressed: agreed ? () => Navigator.pop(ctx, true) : null,
-              child: const Text('Clear & Import', style: TextStyle(color: Colors.white)),
-            ),
-          ],
-        );
-      }),
-    );
-    if (ok != true) return;
-    await _run(() async {
-      await VyaparStockImportService.backup(widget.products);
-      final (u, a, c) = await VyaparStockImportService.apply(rows, widget.products);
-      await widget.onReload?.call();
-      _snack('Stock imported: $u updated, $a added, $c cleared');
-    }, 'Stock import failed');
   }
 
   String get _stem => 'StockSummaryReport_${DateFormat('dd_MM_yy').format(DateTime.now())}';
