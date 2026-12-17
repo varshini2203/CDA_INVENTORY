@@ -59,8 +59,19 @@ class SaleInvoicesReportService {
   static bool _isCancelled(Invoice i) => i.status == 'Cancelled';
   static List<Invoice> _counted(List<Invoice> list) =>
       list.where((i) => !_isCancelled(i)).toList();
-  static String _statusOf(Invoice i) =>
-      _isCancelled(i) ? 'Cancelled' : i.effectiveStatus;
+
+  /// Credit Notes (sale returns) shown as rows of the Sale report, the
+  /// same as Vyapar: they are SUBTRACTED from Total / Received / Balance.
+  /// The report screen passes them in as Invoice rows with this status.
+  static const String creditNoteStatus = 'Credit Note';
+  static bool isCreditNote(Invoice i) => i.status == creditNoteStatus;
+  static double sign(Invoice i) => isCreditNote(i) ? -1 : 1;
+
+  static String _statusOf(Invoice i) => _isCancelled(i)
+      ? 'Cancelled'
+      : isCreditNote(i)
+      ? 'Credit Note'
+      : i.effectiveStatus;
 
   static const List<String> _cols = [
     '#', 'Date', 'Invoice No', 'Party Name', 'Phone', 'Items',
@@ -92,10 +103,17 @@ class SaleInvoicesReportService {
     var paid = 0, pending = 0, overdue = 0;
     final counted = _counted(list);
     final cancelled = list.length - counted.length;
+    double credit = 0;
+    var credits = 0;
     for (final i in counted) {
-      total += i.displayAmount;
-      recv += i.amountPaid;
-      bal += i.balanceDue;
+      total += sign(i) * i.displayAmount;
+      recv += sign(i) * i.amountPaid;
+      bal += sign(i) * i.balanceDue;
+      if (isCreditNote(i)) {
+        credit += i.displayAmount;
+        credits++;
+        continue;
+      }
       switch (i.effectiveStatus) {
         case 'Paid':
           paid++;
@@ -108,8 +126,9 @@ class SaleInvoicesReportService {
       }
     }
     return {
-      'Invoices': '${counted.length}',
+      'Invoices': '${counted.length - credits}',
       if (cancelled > 0) 'Cancelled (not counted)': '$cancelled',
+      if (credits > 0) 'Credit Notes ($credits, minus)': _money.format(credit),
       'Total Sales': _money.format(total),
       'Received': _money.format(recv),
       'Balance Due': _money.format(bal),
@@ -121,6 +140,7 @@ class SaleInvoicesReportService {
   static List<MapEntry<String, double>> byPaymentMode(List<Invoice> list) {
     final m = <String, double>{};
     for (final i in _counted(list)) {
+      if (isCreditNote(i)) continue;
       final k = paymentOf(i);
       m[k] = (m[k] ?? 0) + i.displayAmount;
     }
@@ -195,9 +215,9 @@ class SaleInvoicesReportService {
         put(sh, c, row, data[c]);
       }
       if (!_isCancelled(list[i])) {
-        total += list[i].displayAmount;
-        recv += list[i].amountPaid;
-        bal += list[i].balanceDue;
+        total += sign(list[i]) * list[i].displayAmount;
+        recv += sign(list[i]) * list[i].amountPaid;
+        bal += sign(list[i]) * list[i].balanceDue;
       }
       row++;
     }
@@ -255,9 +275,9 @@ class SaleInvoicesReportService {
 
     double total = 0, recv = 0, bal = 0;
     for (final i in _counted(list)) {
-      total += i.displayAmount;
-      recv += i.amountPaid;
-      bal += i.balanceDue;
+      total += sign(i) * i.displayAmount;
+      recv += sign(i) * i.amountPaid;
+      bal += sign(i) * i.balanceDue;
     }
 
     pw.Widget cell(int c, String t,
