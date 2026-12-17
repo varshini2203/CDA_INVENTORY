@@ -20,6 +20,9 @@ import 'package:cda_inventory/models/invoice.dart';
 import 'package:cda_inventory/screens/invoices/add_invoice_screen.dart';
 import 'package:cda_inventory/utils/status_helpers.dart';
 import 'package:cda_inventory/widgets/common/sales_filters.dart';
+import 'package:cda_inventory/services/sale_invoices_report_service.dart';
+import 'package:cda_inventory/services/excel_export_service.dart';
+import 'package:cda_inventory/services/pdf_export_service.dart';
 import 'package:cda_inventory/services/invoice_challan_pdf_service.dart';
 import 'package:cda_inventory/services/new_product_sale_service.dart';
 import 'package:cda_inventory/services/invoice_vyapar_pdf_service.dart';
@@ -27,13 +30,36 @@ import 'invoice_row_actions.dart';
 import 'credit_note_from_invoice_screen.dart';
 import 'invoice_pdf_preview_screen.dart';
 import 'package:cda_inventory/services/pdf_doc_theme.dart';
-import 'package:cda_inventory/services/sales_export_service.dart';
 
 class InvoiceListScreen extends StatefulWidget {
   const InvoiceListScreen({super.key});
 
   @override
   State<InvoiceListScreen> createState() => _InvoiceListScreenState();
+}
+
+/// Sort options for the Transactions list (Sort / Analyze button).
+enum _SortBy { dateNew, dateOld, amountHigh, amountLow, balanceHigh, invoiceNo, party }
+
+extension _SortByLabel on _SortBy {
+  String get label {
+    switch (this) {
+      case _SortBy.dateNew:
+        return 'Date: Newest first';
+      case _SortBy.dateOld:
+        return 'Date: Oldest first';
+      case _SortBy.amountHigh:
+        return 'Amount: High to Low';
+      case _SortBy.amountLow:
+        return 'Amount: Low to High';
+      case _SortBy.balanceHigh:
+        return 'Balance due: High to Low';
+      case _SortBy.invoiceNo:
+        return 'Invoice No';
+      case _SortBy.party:
+        return 'Party Name A-Z';
+    }
+  }
 }
 
 class _InvoiceListScreenState extends State<InvoiceListScreen> {
@@ -48,6 +74,8 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   bool _showSearchBar = false;
+  _SortBy _sortBy = _SortBy.dateNew;
+  bool _exporting = false;
 
   // ── Filters (mirrors the "All Sale Invoices / Pick a date / All Firms /
   //    All Users" filter row in the reference design) ─────────────────────
@@ -136,7 +164,12 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           inv.invoiceNo.toLowerCase().contains(query) ||
           partyName.contains(query) ||
           phone.contains(query) ||
-          amountStr.contains(query);
+          amountStr.contains(query) ||
+          _paymentType(inv).toLowerCase().contains(query) ||
+          inv.effectiveStatus.toLowerCase().contains(query) ||
+          inv.lineItems.any((li) =>
+          li.description.toLowerCase().contains(query) ||
+              li.serialNumbers.any((sn) => sn.toLowerCase().contains(query)));
       final matchesStatus =
           _statusFilter == kFilterAll || inv.effectiveStatus == _statusFilter;
       final matchesBranch = SalesFilterData.branchMatches(_branchFilter, inv.branch);
@@ -145,10 +178,33 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
 
       return matchesQuery && matchesStatus && matchesBranch && matchesUser && matchesDate;
     }).toList()
-      ..sort((a, b) => (b.purchaseDateTime ?? DateTime(2000))
-          .compareTo(a.purchaseDateTime ?? DateTime(2000)));
+      ..sort(_compare);
 
     setState(() => _filteredInvoices = filtered);
+  }
+
+  int _compare(Invoice a, Invoice b) {
+    final da = a.purchaseDateTime ?? DateTime(2000);
+    final db = b.purchaseDateTime ?? DateTime(2000);
+    switch (_sortBy) {
+      case _SortBy.dateNew:
+        return db.compareTo(da);
+      case _SortBy.dateOld:
+        return da.compareTo(db);
+      case _SortBy.amountHigh:
+        return b.displayAmount.compareTo(a.displayAmount);
+      case _SortBy.amountLow:
+        return a.displayAmount.compareTo(b.displayAmount);
+      case _SortBy.balanceHigh:
+        return b.balanceDue.compareTo(a.balanceDue);
+      case _SortBy.invoiceNo:
+        final na = int.tryParse(a.invoiceNo.trim());
+        final nb = int.tryParse(b.invoiceNo.trim());
+        if (na != null && nb != null) return na.compareTo(nb);
+        return a.invoiceNo.compareTo(b.invoiceNo);
+      case _SortBy.party:
+        return _partyName(a).toLowerCase().compareTo(_partyName(b).toLowerCase());
+    }
   }
 
   void _clearFilters() {
@@ -168,9 +224,24 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     return custName.isNotEmpty ? custName : inv.vendorName;
   }
 
-  String _paymentType(Invoice inv) {
-    if (inv.payments.isEmpty) return '—';
-    return inv.payments.last.method;
+  String _paymentType(Invoice inv) => SaleInvoicesReportService.paymentOf(inv);
+
+  /// One line describing search / filters / sort (printed in the reports).
+  String get _filterText {
+    final parts = <String>[
+      'Status: $_statusFilter',
+      if (_dateRangeFilter != null)
+        'Dates: ${DateFormat('dd-MM-yyyy').format(_dateRangeFilter!.start)} to '
+            '${DateFormat('dd-MM-yyyy').format(_dateRangeFilter!.end)}'
+      else
+        'Period: $_periodFilter',
+      'Firm: $_branchFilter',
+      'Party: $_userFilter',
+      if (_searchController.text.trim().isNotEmpty)
+        'Search: "${_searchController.text.trim()}"',
+      'Sort: ${_sortBy.label}',
+    ];
+    return parts.join('  |  ');
   }
 
   // Cancelled invoices are listed but not counted (same as Vyapar).
@@ -280,62 +351,73 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     }
   }
 
-  // ── Export (bulk) ───────────────────────────────────────────────────────
-
-  // ── Export: real Excel (.xlsx) + PDF report — SalesExportService ─────
-  static const String _exportTitle = 'Sale Invoices';
-  static const List<String> _exportHeaders = ['Date', 'Invoice No', 'Party Name', 'Payment Type', 'Amount', 'Received', 'Balance', 'Status'];
-  List<List<Object?>> get _exportRows => _filteredInvoices.map((inv) {
-    final cancelled = inv.status == 'Cancelled';
-    final paidNoRec = inv.status == 'Paid' && inv.payments.isEmpty;
-    return <Object?>[
-      inv.purchaseDate,
-      inv.invoiceNo,
-      _partyName(inv),
-      _paymentType(inv),
-      inv.displayAmount,
-      paidNoRec ? inv.displayAmount : inv.amountPaid,
-      paidNoRec ? 0.0 : inv.balanceDue,
-      cancelled ? 'Cancelled' : inv.effectiveStatus,
-    ];
-  }).toList();
-  List<MapEntry<String, String>> get _exportSummary => [MapEntry('Total Sales', _money2.format(_totalSalesAmount)), MapEntry('Received', _money2.format(_totalReceived)), MapEntry('Balance', _money2.format(_totalBalance))];
-
+  // ── Export (bulk) — real Excel + themed PDF of the list on screen ─────
   Future<void> _exportExcel() async {
     if (_filteredInvoices.isEmpty) {
       _showSnack('Nothing to export', isError: true);
       return;
     }
+    setState(() => _exporting = true);
     try {
-      await SalesExportService.excel(
-        title: _exportTitle,
-        headers: _exportHeaders,
-        rows: _exportRows,
-        sumCols: const {4, 5, 6},
-        summary: _exportSummary,
-      );
+      final bytes = SaleInvoicesReportService.toExcel(_filteredInvoices,
+          filters: _filterText);
+      await ExcelExportService.download(
+          bytes, SaleInvoicesReportService.fileName('xlsx'));
+      _showSnack('Excel exported (${_filteredInvoices.length} invoices)');
     } catch (e) {
       _showSnack('Excel export failed: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
     }
   }
 
-  Future<void> _exportPdf() async {
+  /// [print] = open the print dialog; otherwise download the PDF.
+  Future<void> _exportPdf({bool print = false}) async {
     if (_filteredInvoices.isEmpty) {
       _showSnack('Nothing to export', isError: true);
       return;
     }
+    setState(() => _exporting = true);
     try {
-      await SalesExportService.pdf(
-        title: _exportTitle,
-        headers: _exportHeaders,
-        rows: _exportRows,
-        moneyCols: const {4, 5, 6},
-        sumCols: const {4, 5, 6},
-        summary: _exportSummary,
-      );
+      final bytes = await SaleInvoicesReportService.toPdf(_filteredInvoices,
+          filters: _filterText);
+      if (print) {
+        await Printing.layoutPdf(
+          name: SaleInvoicesReportService.fileName('pdf'),
+          onLayout: (_) async => bytes,
+        );
+      } else {
+        await PdfExportService.download(
+            bytes, SaleInvoicesReportService.fileName('pdf'));
+        _showSnack('PDF exported (${_filteredInvoices.length} invoices)');
+      }
     } catch (e) {
       _showSnack('PDF export failed: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
     }
+  }
+
+  // ── Sort / Analyze sheet ────────────────────────────────────────────────
+  Future<void> _openAnalyze() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+      builder: (ctx) => _AnalyzeSheet(
+        invoices: _filteredInvoices,
+        sortBy: _sortBy,
+        partyName: _partyName,
+        paymentType: _paymentType,
+        money: _money2,
+        onSort: (v) {
+          setState(() => _sortBy = v);
+          _applySortAndFilter();
+        },
+      ),
+    );
   }
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -542,74 +624,6 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _showSearchBar
-            ? Container(
-          height: 42,
-          width: double.infinity,
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: kBorder),
-          ),
-          child: TextField(
-            controller: _searchController,
-            focusNode: _searchFocusNode,
-            autofocus: true,
-            cursorColor: kTextDark,
-            showCursor: true,
-            enableInteractiveSelection: true,
-            style: const TextStyle(
-              fontSize: 14,
-              color: kTextDark,
-              fontWeight: FontWeight.w500,
-            ),
-            decoration: InputDecoration(
-              isDense: true,
-              filled: true,
-              fillColor: Colors.white,
-              hintText: 'Search Transactions',
-              hintStyle: const TextStyle(color: kTextMute, fontSize: 14),
-              prefixIcon: const Icon(Icons.search_rounded, color: kTextMute, size: 20),
-              suffixIcon: _searchController.text.isEmpty
-                  ? null
-                  : IconButton(
-                icon: const Icon(Icons.close_rounded, color: kTextMute, size: 18),
-                onPressed: () {
-                  _searchController.clear();
-                  setState(() => _showSearchBar = false);
-                },
-              ),
-              border: InputBorder.none,
-              contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
-            ),
-          ),
-        )
-            : GestureDetector(
-          onTap: () {
-            setState(() => _showSearchBar = true);
-            WidgetsBinding.instance.addPostFrameCallback((_) => _searchFocusNode.requestFocus());
-          },
-          child: Container(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: kBorder),
-            ),
-            child: const Row(children: [
-              Icon(Icons.search_rounded, color: kTextMute, size: 20),
-              SizedBox(width: 8),
-              Expanded(
-                child: Text('Search Transactions',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: kTextMute, fontSize: 14)),
-              ),
-            ]),
-          ),
-        ),
-        const SizedBox(height: 10),
         ElevatedButton.icon(
           onPressed: _navigateToAddInvoice,
           style: ElevatedButton.styleFrom(
@@ -794,29 +808,101 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       children: [
         const Text('Transactions',
             style: TextStyle(color: kTextDark, fontSize: 15, fontWeight: FontWeight.w700)),
-        const Spacer(),
-        IconButton(
-          tooltip: 'Search',
-          icon: const Icon(Icons.search_rounded, size: 20, color: kTextSub),
-          onPressed: () {
-            setState(() => _showSearchBar = true);
-            WidgetsBinding.instance.addPostFrameCallback((_) => _searchFocusNode.requestFocus());
-          },
+        const SizedBox(width: 8),
+        Text('(${_filteredInvoices.length})',
+            style: const TextStyle(color: kTextMute, fontSize: 13)),
+        const SizedBox(width: 12),
+        // Inline search box (opens from the search icon)
+        Expanded(
+          child: _showSearchBar
+              ? Container(
+            height: 40,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: kBlue.withValues(alpha: 0.5)),
+            ),
+            child: TextField(
+              controller: _searchController,
+              focusNode: _searchFocusNode,
+              autofocus: true,
+              cursorColor: kTextDark,
+              style: const TextStyle(
+                  fontSize: 13.5, color: kTextDark, fontWeight: FontWeight.w500),
+              decoration: InputDecoration(
+                isDense: true,
+                filled: true,
+                fillColor: Colors.white,
+                hintText: 'Invoice no, party, phone, item, serial, mode…',
+                hintStyle: const TextStyle(color: kTextMute, fontSize: 13),
+                prefixIcon:
+                const Icon(Icons.search_rounded, color: kTextMute, size: 19),
+                suffixIcon: IconButton(
+                  tooltip: 'Close search',
+                  icon: const Icon(Icons.close_rounded, color: kTextMute, size: 18),
+                  onPressed: () {
+                    _searchController.clear();
+                    setState(() => _showSearchBar = false);
+                  },
+                ),
+                border: InputBorder.none,
+                contentPadding:
+                const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+              ),
+            ),
+          )
+              : const SizedBox.shrink(),
         ),
+        if (!_showSearchBar)
+          IconButton(
+            tooltip: 'Search',
+            icon: const Icon(Icons.search_rounded, size: 20, color: kTextSub),
+            onPressed: () {
+              setState(() => _showSearchBar = true);
+              WidgetsBinding.instance
+                  .addPostFrameCallback((_) => _searchFocusNode.requestFocus());
+            },
+          ),
         IconButton(
           tooltip: 'Sort / Analyze',
-          icon: const Icon(Icons.bar_chart_rounded, size: 20, color: kTextSub),
-          onPressed: () {},
+          icon: Icon(Icons.bar_chart_rounded,
+              size: 20, color: _sortBy == _SortBy.dateNew ? kTextSub : kBlue),
+          onPressed: _openAnalyze,
         ),
         IconButton(
           tooltip: 'Export to Excel',
           icon: const Icon(Icons.grid_on_rounded, size: 20, color: kGreen),
-          onPressed: _exportExcel,
+          onPressed: _exporting ? null : _exportExcel,
         ),
-        IconButton(
+        PopupMenuButton<bool>(
           tooltip: 'Print / Export PDF',
-          icon: const Icon(Icons.print_rounded, size: 20, color: kTextSub),
-          onPressed: _exportPdf,
+          enabled: !_exporting,
+          color: Colors.white,
+          icon: _exporting
+              ? const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2, color: kTextSub))
+              : const Icon(Icons.print_rounded, size: 20, color: kTextSub),
+          onSelected: (print) => _exportPdf(print: print),
+          itemBuilder: (_) => const [
+            PopupMenuItem(
+              value: true,
+              child: Row(children: [
+                Icon(Icons.print_rounded, size: 19, color: kTextDark),
+                SizedBox(width: 10),
+                Text('Print', style: TextStyle(color: kTextDark, fontSize: 14)),
+              ]),
+            ),
+            PopupMenuItem(
+              value: false,
+              child: Row(children: [
+                Icon(Icons.picture_as_pdf_rounded, size: 19, color: kRed),
+                SizedBox(width: 10),
+                Text('Export PDF', style: TextStyle(color: kTextDark, fontSize: 14)),
+              ]),
+            ),
+          ],
         ),
       ],
     );
@@ -1130,6 +1216,249 @@ class _InvoiceTable extends StatelessWidget {
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
       onPressed: onTap,
+    );
+  }
+}
+// ═══════════════════════════════════════════════════════════════════════════
+//  SORT / ANALYZE SHEET — sort the list + quick analysis of what is shown
+// ═══════════════════════════════════════════════════════════════════════════
+
+class _AnalyzeSheet extends StatefulWidget {
+  const _AnalyzeSheet({
+    required this.invoices,
+    required this.sortBy,
+    required this.partyName,
+    required this.paymentType,
+    required this.money,
+    required this.onSort,
+  });
+
+  final List<Invoice> invoices;
+  final _SortBy sortBy;
+  final String Function(Invoice) partyName;
+  final String Function(Invoice) paymentType;
+  final NumberFormat money;
+  final ValueChanged<_SortBy> onSort;
+
+  @override
+  State<_AnalyzeSheet> createState() => _AnalyzeSheetState();
+}
+
+class _AnalyzeSheetState extends State<_AnalyzeSheet> {
+  static const Color _navy = Color(0xFF0A1628);
+  static const Color _blue = Color(0xFF2F6FE4);
+  static const Color _green = Color(0xFF00B894);
+  static const Color _amber = Color(0xFFE08E00);
+  static const Color _red = Color(0xFFE94D5F);
+
+  late _SortBy _sort = widget.sortBy;
+
+  Widget _title(String t) => Padding(
+    padding: const EdgeInsets.only(top: 16, bottom: 8),
+    child: Text(t,
+        style: const TextStyle(
+            color: _navy, fontSize: 14, fontWeight: FontWeight.w800)),
+  );
+
+  Widget _stat(String label, String value, Color c) => Expanded(
+    child: Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: c.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: c.withValues(alpha: 0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label,
+              style: TextStyle(
+                  fontSize: 11.5,
+                  color: Colors.grey.shade700,
+                  fontWeight: FontWeight.w600)),
+          const SizedBox(height: 3),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(value,
+                style: TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w800, color: c)),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  /// Horizontal bar rows: label | bar | amount.
+  Widget _bars(List<MapEntry<String, double>> rows, Color color) {
+    if (rows.isEmpty) {
+      return Text('No data', style: TextStyle(color: Colors.grey.shade600));
+    }
+    final max = rows.map((e) => e.value).fold<double>(0, (a, b) => b > a ? b : a);
+    return Column(
+      children: [
+        for (final e in rows)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 150,
+                  child: Text(e.key,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12.5, color: Colors.black87)),
+                ),
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: max <= 0 ? 0 : e.value / max,
+                      minHeight: 10,
+                      color: color,
+                      backgroundColor: color.withValues(alpha: 0.12),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 110,
+                  child: Text(widget.money.format(e.value),
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.black87)),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Cancelled invoices are not counted (same as the Total Sales card).
+    final list = widget.invoices.where((i) => i.status != 'Cancelled').toList();
+    final cancelled = widget.invoices.length - list.length;
+    double total = 0, recv = 0, bal = 0;
+    var paid = 0, pending = 0, overdue = 0;
+    final byMode = <String, double>{};
+    final byParty = <String, double>{};
+    for (final i in list) {
+      total += i.displayAmount;
+      recv += i.amountPaid;
+      bal += i.balanceDue;
+      switch (i.effectiveStatus) {
+        case 'Paid':
+          paid++;
+          break;
+        case 'Overdue':
+          overdue++;
+          break;
+        default:
+          pending++;
+      }
+      final m = widget.paymentType(i);
+      byMode[m] = (byMode[m] ?? 0) + i.displayAmount;
+      final p = widget.partyName(i);
+      byParty[p] = (byParty[p] ?? 0) + i.displayAmount;
+    }
+    final modes = byMode.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    final parties = (byParty.entries.toList()..sort((a, b) => b.value.compareTo(a.value)))
+        .take(5)
+        .toList();
+    final avg = list.isEmpty ? 0.0 : total / list.length;
+
+    return DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.8,
+      maxChildSize: 0.95,
+      minChildSize: 0.4,
+      builder: (context, scroll) => ListView(
+        controller: scroll,
+        padding: const EdgeInsets.fromLTRB(18, 10, 18, 24),
+        children: [
+          Center(
+            child: Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                  color: Colors.grey.shade300,
+                  borderRadius: BorderRadius.circular(2)),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Icon(Icons.bar_chart_rounded, color: _navy),
+              const SizedBox(width: 8),
+              const Text('Sort & Analyze',
+                  style: TextStyle(
+                      color: _navy, fontSize: 18, fontWeight: FontWeight.w800)),
+              const Spacer(),
+              IconButton(
+                icon: const Icon(Icons.close_rounded, color: Colors.black54),
+                onPressed: () => Navigator.pop(context),
+              ),
+            ],
+          ),
+          Text(
+              'Based on the ${widget.invoices.length} invoices shown (search and filters applied)'
+                  '${cancelled > 0 ? ', $cancelled cancelled not counted' : ''}',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+
+          _title('Sort by'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final s in _SortBy.values)
+                ChoiceChip(
+                  label: Text(s.label,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: _sort == s ? Colors.white : Colors.black87)),
+                  selected: _sort == s,
+                  selectedColor: _navy,
+                  backgroundColor: Colors.grey.shade100,
+                  showCheckmark: false,
+                  onSelected: (_) {
+                    setState(() => _sort = s);
+                    widget.onSort(s);
+                  },
+                ),
+            ],
+          ),
+
+          _title('Summary'),
+          Row(children: [
+            _stat('Invoices', '${list.length}', _navy),
+            const SizedBox(width: 8),
+            _stat('Total Sales', widget.money.format(total), _blue),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            _stat('Received', widget.money.format(recv), _green),
+            const SizedBox(width: 8),
+            _stat('Balance Due', widget.money.format(bal), _red),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            _stat('Average Invoice', widget.money.format(avg), _amber),
+            const SizedBox(width: 8),
+            _stat('Paid / Pending / Overdue', '$paid / $pending / $overdue', _navy),
+          ]),
+
+          _title('Sales by Payment Mode'),
+          _bars(modes, _blue),
+
+          _title('Top 5 Customers'),
+          _bars(parties, _green),
+        ],
+      ),
     );
   }
 }

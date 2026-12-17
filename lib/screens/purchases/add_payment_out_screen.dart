@@ -538,16 +538,24 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
   Widget _buildBottomSection() {
     return LayoutBuilder(builder: (context, constraints) {
       final isNarrow = constraints.maxWidth < 760;
-      final children = [
+      // Narrow: plain stacked cards. Expanded can't be used here because the
+      // page scrolls, so the Column has no fixed height to share out.
+      if (isNarrow) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _notesCard(),
+          const SizedBox(height: 18),
+          _attachmentsCard(),
+          const SizedBox(height: 18),
+          _amountCard(),
+        ]);
+      }
+      return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(flex: 4, child: _notesCard()),
-        const SizedBox(width: 18, height: 18),
+        const SizedBox(width: 18),
         Expanded(flex: 3, child: _attachmentsCard()),
-        const SizedBox(width: 18, height: 18),
+        const SizedBox(width: 18),
         Expanded(flex: 3, child: _amountCard()),
-      ];
-      return isNarrow
-          ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)
-          : IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: children));
+      ]);
     });
   }
 
@@ -638,9 +646,13 @@ class _AddPaymentOutScreenState extends State<AddPaymentOutScreen> {
             border: Border.all(color: kBorder),
             borderRadius: BorderRadius.circular(6),
           ),
-          child: Text(
-            '₹${(double.tryParse(amountController.text.trim()) ?? 0).toStringAsFixed(2)}',
-            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kTextDark),
+          // Rebuilds on every keystroke in the Amount field.
+          child: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: amountController,
+            builder: (_, value, __) => Text(
+              '₹${(double.tryParse(value.text.trim()) ?? 0).toStringAsFixed(2)}',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kTextDark),
+            ),
           ),
         ),
       ]),

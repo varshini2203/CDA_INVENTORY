@@ -248,12 +248,16 @@ class InvoiceService {
   }
 
   // ── Next invoice number suggestion (sequential: 001, 002, 003 …) ──────────
-  // Looks at every existing invoice whose number is purely digits, takes the
-  // highest, and returns that + 1 padded to at least 3 digits (it grows
-  // naturally to 1000, 1001 … after 999). Old random-style numbers such as
-  // "INV-230726-4F2K" are ignored, so the sequence starts at 001 and carries
-  // on from there. A final server-side duplicate check guards against two
-  // people creating an invoice at the same moment.
+  // Looks at every existing invoice whose number is purely digits AND at
+  // most 5 digits long, takes the highest, and returns that + 1 padded to at
+  // least 3 digits (001 … 999, then 1000, 1001 …).
+  // Ignored (they stay on their old invoices, untouched):
+  //   • old date-style 6-digit numbers such as "612312"
+  //   • old random-style numbers such as "INV-230726-4F2K"
+  // A final duplicate check guards against two people creating an invoice
+  // at the same moment.
+  static const int _maxSequenceDigits = 5;
+
   Future<String> suggestNextInvoiceNumber({bool forceRefresh = false}) async {
     final invoices = await fetchInvoices(forceRefresh: true);
     int maxNo = 0;
@@ -261,6 +265,7 @@ class InvoiceService {
     for (final inv in invoices) {
       final no = inv.invoiceNo.trim();
       if (!digitsOnly.hasMatch(no)) continue;
+      if (no.length > _maxSequenceDigits) continue; // old 6-digit style
       final n = int.tryParse(no) ?? 0;
       if (n > maxNo) maxNo = n;
     }
